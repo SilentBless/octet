@@ -14,9 +14,10 @@ priv fn filled(at: u64, stop: u64, count: u64) -> u64 fails { Error } {
 priv fn fill_limit(p: Plan, index: u64) -> u64 {
     let .Some(controller) = p.fields[index].controller else { return std.u64.MAX }
     let field = p.fields[controller]
-    let .Length { unit, .. } = field.role else { return field.limit }
-    if field.limit > std.u64.MAX / unit { return std.u64.MAX }
-    field.limit * unit
+    let .Length { unit, bias, .. } = field.role else { return std.u64.MAX }
+    let count = field.limit - bias
+    if count > std.u64.MAX / unit { return std.u64.MAX }
+    count * unit
 }
 
 priv fn fill_body(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, p: Plan, t: Types, e: Edges, i: u64, suffix: u64) {

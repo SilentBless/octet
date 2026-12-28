@@ -15,7 +15,7 @@ priv enum Order { Unset, Big, Little }
 priv enum Role {
     Input
     Constant(u64)
-    Length { target: u64, unit: u64 }
+    Length { target: u64, unit: u64, bias: u64 }
     Total
     Computed
 }
@@ -65,9 +65,12 @@ priv fn length_role(ops: Vec<std.meta.OpSig>, index: u64, args: Vec<std.meta.Att
     let name = ops[index].sig.name
     let unit = if count { std.meta.attr_int(args, "unit", 1)? } else { 1i64 }
     if unit <= 0 { fail invalid(name, "element width must be positive") }
+    let bias = if count { std.meta.attr_int(args, "bias", 0)? } else { 0i64 }
+    if bias < 0 { fail invalid(name, "count bias must be nonnegative") }
     let target: Option<u64> = .None
     for a in args {
-        if a.key == "limit" || (count && a.key == "unit") { continue }
+        if a.key == "limit" { continue }
+        if count && (a.key == "unit" || a.key == "bias") { continue }
         if !flag(a) || target is .Some(_) { fail invalid(name, "expected one field name") }
         for i in index + 1..ops.len() {
             if ops[i].sig.name == a.key { target = .Some(i); break }
@@ -75,7 +78,7 @@ priv fn length_role(ops: Vec<std.meta.OpSig>, index: u64, args: Vec<std.meta.Att
         if target is .None { fail invalid(name, "length must name a later field") }
     }
     let .Some(i) = target else { fail invalid(name, "missing length target") }
-    .Length { target: i, unit: unit.to_u64() }
+    .Length { target: i, unit: unit.to_u64(), bias: bias.to_u64() }
 }
 
 priv fn set_role(mut field: Field, role: Role) fails { std.meta.Refused } {

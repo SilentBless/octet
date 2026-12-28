@@ -10,12 +10,13 @@ priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, raw: std.meta.Expr
     let .Some(controller) = p.fields[i].controller else { fail invalid(p.fields[i].name, "missing length") }
     let f = p.fields[controller]
     let value = number(mut b, f, raw, e.starts[controller])?
-    let scale = if f.role is .Length { unit, .. } { unit } else { 0u64 }
+    let (scale, bias) = if f.role is .Length { unit, bias, .. } { (unit, bias) } else { (0u64, 0u64) }
+    let base = std.meta.u64_lit(mut b, bias)
     let unit = std.meta.u64_lit(mut b, scale)
     let limit = std.meta.u64_lit(mut b, f.limit)
     let tail = std.meta.u64_lit(mut b, suffix)
     let start = e.starts[i]
-    quote { body_end($start, $value, $limit, $unit, $tail)? }
+    quote { body_end($start, $value, $limit, $unit, $base, $tail)? }
 }
 
 priv fn validator(mut b: std.meta.Builder, callback: std.meta.Def, value: std.meta.Expr) -> std.meta.Expr {

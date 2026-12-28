@@ -32,22 +32,25 @@ priv fn advance(at: u64, length: u64, suffix: u64) -> u64 fails { Error } {
 }
 
 @inline
-priv fn body_end(at: u64, value: u64, limit: u64, unit: u64, suffix: u64) -> u64 fails { Error } {
+priv fn body_end(at: u64, value: u64, limit: u64, unit: u64, bias: u64, suffix: u64) -> u64 fails { Error } {
     fit(value, limit)?
     if unit == 0 {
         if value < at + suffix { fail .InvalidLength { at } }
         return value - suffix
     }
-    if value > (std.u64.MAX - at - suffix) / unit { fail .InvalidLength { at } }
-    at + value * unit
+    if value < bias { fail .InvalidLength { at } }
+    let count = value - bias
+    if count > (std.u64.MAX - at - suffix) / unit { fail .InvalidLength { at } }
+    at + count * unit
 }
 
 @inline
-priv fn units(at: u64, length: u64, unit: u64, limit: u64) -> u64 fails { Error } {
+priv fn units(at: u64, length: u64, unit: u64, bias: u64, limit: u64) -> u64 fails { Error } {
     if length % unit != 0 { fail .InvalidLength { at } }
     let n = length / unit
-    fit(n, limit)?
-    n
+    if n > std.u64.MAX - bias { fail .InvalidLength { at } }
+    fit(n + bias, limit)?
+    n + bias
 }
 
 @inline

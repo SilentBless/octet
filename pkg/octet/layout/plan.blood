@@ -46,7 +46,8 @@ priv fn link(mut fields: Vec<Field>, variable: Vec<u64>) fails { std.meta.Refuse
             if total is .Some(_) { fail invalid(f.name, "duplicate total length") }
             total = .Some(i)
         }
-        if f.role is .Length { target, .. } {
+        if f.role is .Length { target, bias, .. } {
+            if bias > limit { fail invalid(f.name, "count bias exceeds field limit") }
             if fields[target].controller is .Some(_) { fail invalid(f.name, "duplicate length controller") }
             if !dynamic(fields[target]) { fail invalid(f.name, "expected a variable-length target") }
             fields[target].controller = .Some(i)

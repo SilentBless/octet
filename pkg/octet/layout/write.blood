@@ -36,12 +36,13 @@ priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: 
     }
     for i in 0..p.fields.len() {
         let f = p.fields[i]
-        if f.role is .Length { target, unit } {
+        if f.role is .Length { target, unit, bias } {
             let start = e.starts[target]
             let end = e.ends[target]
             let scale = std.meta.u64_lit(mut b, unit)
             let limit = std.meta.u64_lit(mut b, f.limit)
-            let value = quote { units($start, $end - $start, $scale, $limit)? }
+            let base = std.meta.u64_lit(mut b, bias)
+            let value = quote { units($start, $end - $start, $scale, $base, $limit)? }
             if mode is .Size { steps.push(.Do { expr: value }) }
             else { steps.push(.Let { name: "length${i}", ty: t.size, value }) }
         }

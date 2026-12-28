@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="296" height="64" viewBox="0 0 37 8" fill="#ef432e">
+  <title>Octet</title>
+  <path fill-rule="evenodd" d="M2 0h4v1h1v1h1v4H7v1H6v1H2V7H1V6H0V2h1V1h1Z M3 2h2v1h1v2H5v1H3V5H2V3h1Z"/>
+  <path d="M11 0h4v1h1v2h-2V2h-2v1h-1v2h1v1h2V5h2v2h-1v1h-4V7h-1V6H9V2h1V1h1Z"/>
+  <path d="M17 0h6v2h-2v6h-2V2h-2Z M24 0h6v2h-4v1h3v2h-3v1h4v2h-6Z M31 0h6v2h-2v6h-2V2h-2Z"/>
+</svg>

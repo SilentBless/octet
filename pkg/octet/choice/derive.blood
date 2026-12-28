@@ -5,18 +5,12 @@ namespace octet
 /// declare one `unknown` variant `(u8, [u8])` to borrow unrecognized payloads.
 /// `read` returns the unused suffix. `view` requires an exact match.
 /// Pass `decode` directly to `choice.walk` for a `Result` with the value and consumed width.
+/// Other layouts can use the enum directly as a field type.
 /// Only `write` validates that a manually constructed unknown value has a representable wire format.
 @deriver(derive_choice, attrs: ChoiceAttrs,
-    uses: [octet.Error, std.Result, require, exact, room,
-           frame_end, frame_matches, write_unknown,
-           std.f32.from_bits, std.f64.from_bits, std.f32.to_bits, std.f64.to_bits,
-           std.u8.to_i8, std.i8.to_u8, std.i16.to_u16, std.i32.to_u32, std.i64.to_u64, std.u8.to_u64,
-           std.bytes.load_u16_le, std.bytes.load_u16_be, std.u16.to_i16,
-           std.bytes.load_u32_le, std.bytes.load_u32_be, std.u32.to_i32,
-           std.bytes.load_u64_le, std.bytes.load_u64_be, std.u64.to_i64,
-           std.bytes.store_u16_le_slice, std.bytes.store_u16_be_slice, std.bytes.store_u32_le_slice,
-           std.bytes.store_u32_be_slice, std.bytes.store_u64_le_slice, std.bytes.store_u64_be_slice],
-    outputs: ["fn {T}.read", "fn {T}.decode", "fn {T}.view", "fn {T}.write", "fn {T}.size"])
+    uses: [octet.Error, std.Result, Reader, Writer],
+    outputs: ["fn {T}.read", "fn {T}.decode", "fn {T}.view", "fn {T}.write", "fn {T}.size",
+              "impl Reader for {T}", "impl Writer for {T}"])
 pub trait Choice {}
 
 priv fn choice_byte(mut b: std.meta.Builder, byte: u8) -> std.meta.Expr {
@@ -163,13 +157,15 @@ pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         quote { exact($src, $consumed)?; $result })
     let write_body = choice_encode(mut b, s.target, config, value, .Some(src))
     let size_body = choice_encode(mut b, s.target, config, src, .None)
-    std.meta.items(b, [
+    let items: Vec<std.meta.Item> = [
         method("${name}.read", [param("src", span, .Read)], pair, read),
         method("${name}.decode", [param("src", span, .Read)], decoded, wrapped),
         method("${name}.view", [param("src", span, .Read)], choice, view),
         method("${name}.write", [param("dst", span, .Inout), param("value", choice, .Read)], size, write_body),
         method("${name}.size", [param("value", choice, .Read)], size, size_body),
-    ])
+    ]
+    embed(mut b, mut items, s, name, choice, choice, true)?
+    std.meta.items(b, items)
 }
 
 priv fn choice_header(mut b: std.meta.Builder, framed: bool, src: std.meta.Expr,

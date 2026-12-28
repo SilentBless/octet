@@ -141,7 +141,7 @@ priv fn writers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.m
         if !(a.varint is .None) { continue }
         decode_exact(mut b, mut writes, t, a, dst, e, i)
     }
-    let result = as_view(mut b, p, dst, e, .Some(values))
+    let result = as_view(mut b, p, t, dst, e, .Some(values))
     let body = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, result))
     let args: Vec<std.meta.ParamSig> = [param("dst", t.bytes, .Inout), param("fields", t.input, .Read)]
     items.push(method("${p.name}.write", move args, t.view, body))

@@ -112,7 +112,7 @@ priv fn read_steps(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges) -> Vec<
 priv fn readers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, p: Plan, t: Types, e: Edges) fails { std.meta.Refused } {
     let raw = std.meta.param(mut b, 0)
     let steps = read_steps(mut b, p, t, e)?
-    let view = as_view(mut b, p, raw, e, .None)
+    let view = as_view(mut b, p, t, raw, e, .None)
     let end = e.end
     let tail = slice(mut b, raw, end, quote { $raw.len })
     let read = std.meta.seq(mut b, steps, quote { ($view, $tail) })

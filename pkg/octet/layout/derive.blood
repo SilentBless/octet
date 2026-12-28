@@ -4,36 +4,26 @@ namespace octet
 /// Both return borrowed views. Only construct views through the generated functions.
 /// `write` returns a view and decodes codec outputs. `encode` returns the byte count instead.
 /// A failed codec or checksum can leave partial output. `append` restores the vector length on error.
-@deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put, within_frame, consumed,
-    std.Vec, grow, rollback, output,
-    Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, buffer_size,
-    std.u8.to_u64, std.u16.to_u64, std.u32.to_u64,
-    std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
-    std.u8.to_i8, std.u16.to_i16, std.u32.to_i32, std.u64.to_i64,
-    std.i8.to_u8, std.i16.to_u16, std.i32.to_u32, std.i64.to_u64,
-    std.f32.from_bits, std.f64.from_bits, std.f32.to_bits, std.f64.to_bits,
-    std.bytes.load_u16_be, std.bytes.load_u16_le,
-    std.bytes.load_u32_be, std.bytes.load_u32_le,
-    std.bytes.load_u64_be, std.bytes.load_u64_le,
-    std.bytes.store_u16_be_slice, std.bytes.store_u16_le_slice,
-    std.bytes.store_u32_be_slice, std.bytes.store_u32_le_slice,
-    std.bytes.store_u64_be_slice, std.bytes.store_u64_le_slice],
+/// Use `Embedded` instead for a child layout that only fails with `octet.Error`.
+/// For other child layouts, bind `read`, `encode` and `size` with `@octet.nested`.
+@deriver(derive_layout, uses: [std.Vec, Codec, Input, Reader, Writer],
     outputs: ["struct {T}.Fields", "struct {T}.View", "fn {T}.View.{op}", "fn {T}.View.bytes",
-              "struct {T}.Spec", "fn {T}.size", "fn {T}.encode",
-              "fn {T}.append",
+              "fn {T}.size", "fn {T}.encode", "fn {T}.append",
               "fn {T}.view", "fn {T}.read", "fn {T}.write"])
 pub trait Layout {}
 
+/// A layout that other layouts can use as `fn child() -> Child.View`.
+/// Use instead of `Layout` when `read`, `encode` and `size` fail only with `octet.Error`.
+@deriver(derive_layout, uses: [std.Vec, Codec, Input, Reader, Writer],
+    outputs: ["struct {T}.Fields", "struct {T}.View", "fn {T}.View.{op}", "fn {T}.View.bytes",
+              "fn {T}.size", "fn {T}.encode", "fn {T}.append",
+              "fn {T}.view", "fn {T}.read", "fn {T}.write",
+              "impl Reader for {T}.View", "impl Writer for {T}.Fields"])
+pub trait Embedded {}
+
 /// `write_with` gives the callback the last variable byte slice, excluding the fixed suffix.
 /// Return the number of bytes filled. On error the scratch space may have changed.
-@deriver(derive_fill, uses: [verify, fit, advance, units, put, capacity, filled,
-    Chunks.borrow, insert_bits, Codec,
-    std.u8.to_u64, std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
-    std.i8.to_u8, std.i16.to_u16, std.i32.to_u32, std.i64.to_u64,
-    std.f32.to_bits, std.f64.to_bits,
-    std.bytes.store_u16_be_slice, std.bytes.store_u16_le_slice,
-    std.bytes.store_u32_be_slice, std.bytes.store_u32_le_slice,
-    std.bytes.store_u64_be_slice, std.bytes.store_u64_le_slice],
+@deriver(derive_fill, uses: [Codec, Input, Reader, Writer],
     outputs: ["struct {T}.Header", "fn {T}.write_with"])
 pub trait Fill {}
 
@@ -43,6 +33,12 @@ priv struct Types {
     size: std.meta.Ty
     input: std.meta.Ty
     view: std.meta.Ty
+    link: std.meta.Def
+    embedded: bool
+}
+
+priv fn input_name(t: Types) -> str {
+    if t.embedded { "embedded" } else { "input" }
 }
 
 priv fn input_fields(p: Plan, skip: Option<u64>) -> Vec<std.meta.StructField> {
@@ -57,8 +53,12 @@ priv fn input_fields(p: Plan, skip: Option<u64>) -> Vec<std.meta.StructField> {
     fields
 }
 
-priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
-    let members: Vec<std.meta.StructField> = [std.meta.StructField { name: "raw", ty: t.bytes, private: true }]
+priv fn records(mut b: std.meta.Builder, p: Plan, t: Types) -> Vec<std.meta.Item> {
+    let input = std.meta.push_ty(mut b, .Named { def: t.link, args: [t.input] })
+    let members: Vec<std.meta.StructField> = [
+        std.meta.StructField { name: "raw", ty: t.bytes, private: true },
+        std.meta.StructField { name: input_name(t), ty: input, private: true },
+    ]
     for i in p.dynamic {
         if p.fields[i].shape is .Encoded(a) {
             members.push(std.meta.StructField { name: "value${i}", ty: a.output, private: true })
@@ -68,40 +68,39 @@ priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
         }
     }
     [std.meta.Item.Struct { name: "${p.name}.Fields", fields: input_fields(p, .None) },
-     std.meta.Item.Struct { name: "${p.name}.View", fields: members },
-     std.meta.Item.Struct { name: "${p.name}.Spec", fields: [
-         std.meta.StructField { name: "input", ty: t.input, private: true },
-         std.meta.StructField { name: "output", ty: t.view, private: true },
-     ] }]
+     std.meta.Item.Struct { name: "${p.name}.View", fields: members }]
 }
 
-priv fn types(mut b: std.meta.Builder) -> Types {
+priv fn types(mut b: std.meta.Builder, s: std.meta.Schema) -> Types fails { std.meta.Refused } {
     let byte = std.meta.push_ty(mut b, .Scalar { kind: .U8 })
     Types {
         bytes: std.meta.push_ty(mut b, .Slice { elem: byte }),
         size: std.meta.u64_ty(mut b),
         input: std.meta.push_ty(mut b, .Emitted { item: 0 }),
         view: std.meta.push_ty(mut b, .Emitted { item: 1 }),
+        link: std.meta.declared_use(s, "octet.Input")?,
+        embedded: std.meta.def_info(s, s.trait_def).path == "octet.Embedded",
     }
 }
 
 @budget(max_steps: 5000000)
 pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
-    let t = types(mut b)
+    let t = types(mut b, s)?
     let p = plan(mut b, s, t.bytes)?
-    let items = records(p, t)
+    let items = records(mut b, p, t)
     let e = edges(mut b, p, .None)
     getters(mut b, mut items, p, t)
     readers(mut b, mut items, p, t, e)?
     writers(mut b, mut items, s, p, t, e)?
+    if t.embedded { embed(mut b, mut items, s, p.name, t.view, t.input, false)? }
     std.meta.items(b, items)
 }
 
 @budget(max_steps: 5000000)
 pub fn derive_fill(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
-    let t = types(mut b)
+    let t = types(mut b, s)?
     let p = plan(mut b, s, t.bytes)?
     let items: Vec<std.meta.Item> = []
     let e = edges(mut b, p, .None)

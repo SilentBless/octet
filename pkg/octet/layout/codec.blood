@@ -14,6 +14,7 @@ priv struct Adapter {
 @derive(Copy)
 priv enum Operations {
     Trait { marker: std.meta.Ty, contract: std.meta.Def, raise: std.meta.Expr }
+    Embedded { reader: std.meta.Def, writer: std.meta.Def }
     Nested { size: std.meta.Def, read: std.meta.Def, write: std.meta.Def, choice: bool }
 }
 
@@ -40,10 +41,11 @@ priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.O
     let name = ops[i].sig.name
     let marker = ops[i].sig.return_type
     let codec = std.meta.def_info(s, def)
-    if codec.shape is .Enum { .. } || layout_spec(codec.shape) {
-        return nested_adapter(s, ops, i, def, codec.shape)?
+    if codec.shape is .Enum { .. } { return nested_adapter(s, ops, i, def, marker, .Choice)? }
+    if layout_input(s, codec.shape) is .Some((input, kind)) {
+        return nested_adapter(s, ops, i, def, input, kind)?
     }
-    if nested_args(s, ops[i].attrs) is .Some(_) { fail invalid(name, "expected a layout Spec or choice") }
+    if nested_args(s, ops[i].attrs) is .Some(_) { fail invalid(name, "expected a child View or choice") }
     let .Struct { fields, .. } = codec.shape else { fail invalid(name, "expected a codec marker") }
     for field in fields {
         if field.name != "binding" { continue }
@@ -72,6 +74,14 @@ priv fn codec_call(mut b: std.meta.Builder, a: Adapter, op: str, args: Vec<std.m
                 std.Result.Ok { value } => value
                 std.Result.Err { error: $error } => $raise
             } }
+        }
+        .Embedded { reader, writer } => {
+            let call = if op == "read" {
+                std.meta.trait_call_typed(mut b, reader, op, [a.output], args)
+            } else {
+                std.meta.trait_call_typed(mut b, writer, op, [a.input], args)
+            }
+            quote { $call? }
         }
         .Nested { size, read, write, choice } => {
             if op == "read" { return nested_read(mut b, read, args) }

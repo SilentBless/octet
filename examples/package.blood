@@ -1,0 +1,5 @@
+Package {
+    name: "examples"
+    caps: [.Stdio]
+    deps: [Dep { name: "octet" }]
+}

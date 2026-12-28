@@ -1,0 +1,83 @@
+namespace examples.s3
+
+// Input is the response body after HTTP transfer decoding.
+@derive(octet.Layout)
+@octet.be
+service Message {
+    @octet.total_length(limit: 33554432) fn total() -> u32
+    @octet.length_of(headers) fn header_size() -> u32
+    @octet.before_self(using: octet.crc32) fn prelude_crc() -> u32
+    fn headers() -> [u8]
+    fn payload() -> [u8]
+    @octet.before_self(using: octet.crc32) fn message_crc() -> u32
+}
+
+// S3 Select uses string headers (type 7). Other EventStream services can use more types.
+@derive(octet.Layout)
+@octet.be
+service StringHeader {
+    @octet.length_of(name) fn name_size() -> u8
+    fn name() -> [u8]
+    @octet.constant(value: 7) fn kind() -> u8
+    @octet.length_of(value) fn value_size() -> u16
+    fn value() -> [u8]
+}
+
+@derive(Copy)
+enum SelectError { InvalidHeaders, ServiceError, UnexpectedEnd, UnknownEvent }
+
+@derive(Copy)
+enum Event { Records, Metadata, End }
+
+priv fn event_type(headers: [u8]) -> Event fails { octet.Error, std.Malformed, SelectError } {
+    let rest = headers
+    let is_event = false
+    let event: Option<Event> = .None
+    while rest.len > 0 {
+        let (header, tail) = StringHeader.read(rest)?
+        let name = std.text.from_utf8_slice(header.name())?
+        let value = std.text.from_utf8_slice(header.value())?
+        if name == "" || value == "" { fail .InvalidHeaders }
+        if name == ":message-type" {
+            if is_event { fail .InvalidHeaders }
+            if value == "error" { fail .ServiceError }
+            if value != "event" { fail .InvalidHeaders }
+            is_event = true
+        }
+        if name == ":event-type" {
+            if event is .Some(_) { fail .InvalidHeaders }
+            event = .Some(match value {
+                "Records" => .Records
+                "Cont" | "Progress" | "Stats" => .Metadata
+                "End" => .End
+                _ => fail .UnknownEvent
+            })
+        }
+        rest = tail
+    }
+    if !is_event { fail .InvalidHeaders }
+    match event { .Some(e) => e, .None => fail .InvalidHeaders }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, octet.Error, SelectError } {
+    provide { std.sys.SystemStdio } {
+        let buf = std.bytes.Bytes.new()
+        loop {
+            // Stop at each boundary, so a bad prelude fails before we read the payload.
+            let msg = Message.view(buf) catch {
+                octet.Error.NeedMore { missing, .. } => {
+                    if std.sys.Stdio.read_in_max(mut buf, missing)? == 0 { fail .UnexpectedEnd }
+                    continue
+                }
+                _ => ?
+            }
+            match event_type(msg.headers())? {
+                // A CSV row can span several events. Don't insert a newline between them.
+                .Records => std.sys.Stdio.write_out(msg.payload())?
+                .Metadata => {}
+                .End => return
+            }
+            buf.clear()
+        }
+    }
+}

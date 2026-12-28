@@ -1,0 +1,50 @@
+namespace examples.png
+
+// Write an indexed PNG. Each bit selects one of the two palette entries.
+@derive(octet.Layout)
+@octet.be
+service Header {
+    fn width() -> u32
+    fn height() -> u32
+    @octet.constant(value: 1) fn depth() -> u8
+    @octet.constant(value: 3) fn color_type() -> u8
+    @octet.constant(value: 0) fn compression() -> u8
+    @octet.constant(value: 0) fn filter() -> u8
+    @octet.constant(value: 0) fn interlace() -> u8
+}
+
+@derive(octet.Layout)
+@octet.be
+service Chunk {
+    @octet.length_of(data, limit: 2147483647) fn length() -> u32
+    fn kind() -> [u8; 4]
+    fn data() -> [u8]
+    @octet.over(kind, data, using: octet.crc32) fn crc() -> u32
+}
+
+pub fn main() fails { octet.Error, std.sys.IoError } {
+    // Each scanline starts with filter 0, then eight pixels, most significant bit first.
+    let rows: [u8; 16] = [
+        0, 0b00111100,
+        0, 0b01111110,
+        0, 0b11100111,
+        0, 0b11000011,
+        0, 0b11000011,
+        0, 0b11100111,
+        0, 0b01111110,
+        0, 0b00111100,
+    ]
+    let pixels = std.compress.deflate.deflate_zlib(rows)
+    let header = [0u8; 13]
+    let _ = Header.encode(mut header, width: 8, height: 8)?
+
+    let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    // Five chunk envelopes, 13 header bytes, six palette bytes and one alpha byte.
+    png.reserve_u8(5 * 12 + 13 + 6 + 1 + pixels.len())
+    let _ = Chunk.append(mut png, kind: b"IHDR", data: header)?
+    let _ = Chunk.append(mut png, kind: b"PLTE", data: b"\x00\x00\x00\xef\x43\x2e")?
+    let _ = Chunk.append(mut png, kind: b"tRNS", data: b"\x00")?
+    let _ = Chunk.append(mut png, kind: b"IDAT", data: pixels)?
+    let _ = Chunk.append(mut png, kind: b"IEND", data: b"")?
+    provide { std.sys.SystemStdio } { std.sys.Stdio.write_out(png)? }
+}

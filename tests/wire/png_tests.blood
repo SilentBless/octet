@@ -1,0 +1,59 @@
+namespace wire.png
+
+@derive(Copy)
+priv enum Invalid { Kind }
+
+priv fn check_kind(kind: [u8]) fails { Invalid } {
+    for c in kind {
+        if c >= 'A' && c <= 'Z' { continue }
+        if c >= 'a' && c <= 'z' { continue }
+        fail .Kind
+    }
+}
+
+@derive(octet.Layout)
+@octet.be
+service Chunk {
+    @octet.length_of(data, limit: 2147483647) fn length() -> u32
+    @octet.validate(using: check_kind) fn kind() -> [u8; 4]
+    fn data() -> [u8]
+    @octet.over(kind, data, using: octet.crc32) fn crc() -> u32
+}
+
+priv const IHDR: [u8; 25] = b"\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+
+test "PNG writes a reference IHDR and reads an empty IEND" {
+    let dst = [165u8; 26]
+    let before = std.perf.heap_allocs()
+    let written = Chunk.write(mut dst, kind: b"IHDR", data: IHDR[8..21])?
+    assert std.slice.eq(written.bytes(), IHDR) && dst[25] == 165
+    let last = Chunk.view(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")?
+    assert last.data().len == 0 && last.crc() == 0xae426082
+    assert std.perf.heap_allocs() == before
+}
+
+test "PNG checksum rejects corruption of either data or stored CRC" {
+    let dst = IHDR
+    for i in 8..25 {
+        dst[i] ^= 1
+        let _ = Chunk.view(dst) catch {
+            octet.Error.Mismatch { at: 21, .. } => { dst[i] ^= 1; continue }
+            _ => ?
+        }
+        assert false
+    }
+}
+
+test "PNG validates input before writing any bytes" {
+    let dst = [127u8; 12]
+    let _ = Chunk.write(mut dst, kind: b"1END", data: b"") catch {
+        Invalid.Kind => { assert std.slice.eq(dst, [127u8; 12]); return }
+        _ => ?
+    }
+    assert false
+}
+
+test "PNG rejects a forbidden length before waiting for the payload" {
+    let _ = Chunk.read(b"\x80\x00\x00\x00IDAT") catch { octet.Error.TooLong { .. } => return, _ => ? }
+    assert false
+}

@@ -1,0 +1,95 @@
+namespace octet
+
+priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: std.meta.Expr) -> Vec<std.meta.Step> {
+    let steps: Vec<std.meta.Step> = []
+    let suffix = p.fixed
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        suffix -= f.width
+        if !(f.role is .Input) { continue }
+        let arg = std.meta.field_expr(mut b, values, f.name)
+        let at = e.starts[i]
+        if f.shape is .Bytes {
+            let width = std.meta.u64_lit(mut b, f.width)
+            steps.push(.Do { expr: quote { verify($at, $width, $arg.len)? } })
+        }
+        if f.bits != 0 {
+            let mask = std.meta.u64_lit(mut b, max_value(f))
+            steps.push(.Do { expr: quote { fit(std.u8.to_u64($arg), $mask)? } })
+        }
+        if f.shape is .Body {
+            let tail = std.meta.u64_lit(mut b, suffix)
+            let value = quote { advance($at, $arg.len, $tail)? }
+            steps.push(.Let { name: "end${i}", ty: t.size, value })
+        }
+        if f.validator is .Some(cb) { steps.push(.Do { expr: validator(mut b, cb, arg) }) }
+    }
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        if f.role is .Length { target, unit } {
+            let start = e.starts[target]
+            let end = e.ends[target]
+            let scale = std.meta.u64_lit(mut b, unit)
+            let limit = std.meta.u64_lit(mut b, f.limit)
+            let value = quote { units($start, $end - $start, $scale, $limit)? }
+            steps.push(.Let { name: "length${i}", ty: t.size, value })
+        }
+        if f.role is .Total {
+            let limit = std.meta.u64_lit(mut b, f.limit)
+            let end = e.end
+            steps.push(.Do { expr: quote { fit($end, $limit)? } })
+        }
+    }
+    steps
+}
+
+priv fn stores(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, e: Edges, dst: std.meta.Expr, values: std.meta.Expr) -> Vec<std.meta.Step> fails { std.meta.Refused } {
+    let steps: Vec<std.meta.Step> = []
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        let at = e.starts[i]
+        let .Number(kind) = f.shape else {
+            let arg = std.meta.field_expr(mut b, values, f.name)
+            steps.push(.Do { expr: quote { put(mut $dst, $at, $arg) } })
+            continue
+        }
+        let value = match f.role {
+            .Input => std.meta.field_expr(mut b, values, f.name)
+            .Constant(n) => narrow(mut b, kind, std.meta.u64_lit(mut b, n))
+            .Length { .. } => narrow(mut b, kind, std.meta.local(mut b, "length${i}"))
+            .Total => narrow(mut b, kind, e.end)
+            .Computed => continue
+        }
+        if f.bits == 0 {
+            steps.push(.Do { expr: store_scalar(mut b, kind, f.big, dst, at, value) })
+        } else {
+            if f.shift + f.bits == 8 { steps.push(.Do { expr: quote { $dst[$at] = 0u8 } }) }
+            let shift = std.meta.u64_lit(mut b, f.shift)
+            let mask = std.meta.u64_lit(mut b, max_value(f))
+            steps.push(.Do { expr: quote { insert_bits(mut $dst, $at, $shift, $mask, $value) } })
+        }
+    }
+    for patch in p.patches {
+        let i = patch.index
+        let f = p.fields[i]
+        let .Number(kind) = f.shape else { fail invalid(f.name, "non-numeric checksum") }
+        let sum = calculate(mut b, s, patch, dst, e.starts, e.ends)?
+        steps.push(.Let { name: "sum${i}", ty: f.ty, value: sum })
+        let value = std.meta.local(mut b, "sum${i}")
+        steps.push(.Do { expr: store_scalar(mut b, kind, f.big, dst, e.starts[i], value) })
+    }
+    steps
+}
+
+priv fn writers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema, p: Plan, t: Types, e: Edges) fails { std.meta.Refused } {
+    let dst = std.meta.param(mut b, 0)
+    let values = std.meta.param(mut b, 1)
+    let end = e.end
+    let steps = preflight(mut b, p, t, e, values)
+    steps.push(.Do { expr: quote { room($dst, $end)? } })
+    let writes = stores(mut b, s, p, e, dst, values)?
+    let result = as_view(mut b, p, dst, e)
+    let body = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, result))
+    let args: Vec<std.meta.ParamSig> = [param("dst", t.bytes, .Inout), param("fields", t.input, .Read)]
+    items.push(method("${p.name}.write", move args, t.view, body))
+}

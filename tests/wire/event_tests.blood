@@ -1,0 +1,31 @@
+namespace wire.events
+
+@derive(octet.Layout)
+@octet.be
+service Event {
+    @octet.total_length(limit: 16842768) fn total() -> u32
+    @octet.length_of(headers, limit: 131072) fn headers_length() -> u32
+    @octet.before_self(using: octet.crc32) fn prelude_crc() -> u32
+    fn headers() -> [u8]
+    fn body() -> [u8]
+    @octet.before_self(using: octet.crc32) fn message_crc() -> u32
+}
+
+test "EventStream includes the stored prelude CRC but not the next frame" {
+    let src = b"\x00\x00\x00\x13\x00\x00\x00\x00\x42\x62\x32\x3babc\x0c\x53\xfa\x7c\x00\x00\x00\x10\x00\x00\x00\x00\x05\xc2\x48\xeb\x7d\x98\xc8\xff"
+    let (a, rest) = Event.read(src)?
+    let b = Event.view(rest)?
+    assert std.slice.eq(a.body(), b"abc") && b.total() == 16 && b.body().len == 0
+    let dst = [165u8; 19]
+    assert std.slice.eq(Event.write(mut dst, headers: b"", body: b"abc")?.bytes(), src[..19])
+    dst[12] = 0
+    assert (try Event.view(dst)) is .Err(.Mismatch { at: 15, .. })
+}
+
+test "EventStream rejects the corrupt prelude before waiting for a one MiB body" {
+    let bad = b"\x00\x10\x00\x13\x00\x00\x00\x00\x42\x62\x32\x3b"
+    assert (try Event.read(bad)) is .Err(.Mismatch { at: 8, .. })
+    assert (try Event.read(bad[..11])) is .Err(.NeedMore { at: 11, missing: 1 })
+    let valid = b"\x00\x00\x00\x13\x00\x00\x00\x00\x42\x62\x32\x3b"
+    assert (try Event.read(valid)) is .Err(.NeedMore { at: 12, missing: 7 })
+}

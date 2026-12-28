@@ -1,0 +1,64 @@
+namespace wire.frames
+
+@derive(octet.Layout)
+@octet.be
+service DnsFrame {
+    @octet.length_of(message) fn length() -> u16
+    fn message() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+service GrpcFrame {
+    fn compressed() -> u8
+    @octet.length_of(message) fn length() -> u32
+    fn message() -> [u8]
+}
+
+test "gRPC writes only the envelope and returns its exact bytes" {
+    let dst = [255u8; 12]
+    let frame = GrpcFrame.write(mut dst, compressed: 0, message: b"\x0a\x02hi")?
+    assert std.slice.eq(frame.bytes(), b"\x00\x00\x00\x00\x04\x0a\x02hi")
+    assert dst[9] == 255
+}
+
+test "read keeps the next DNS frame out of the first message" {
+    let src = b"\x00\x03abc\x00\x02de"
+    let (a, tail) = DnsFrame.read(src)?
+    let b = DnsFrame.view(tail)?
+    assert std.slice.eq(a.bytes(), src[..5])
+    assert std.slice.eq(a.message(), b"abc")
+    assert b.length() == 2 && std.slice.eq(b.message(), b"de")
+    assert (try DnsFrame.view(src)) is .Err(.Trailing { at: 5 })
+}
+
+test "gRPC rejects every incomplete prefix and reports the next boundary" {
+    let src = b"\x00\x00\x00\x00\x04\x0a\x02hi"
+    for i in 0..src.len() {
+        let .Err(.NeedMore { at, missing }) = try GrpcFrame.read(src[..i]) else { assert false; return }
+        assert at == i
+        assert missing == (if i < 5 { 5 } else { src.len() }) - i
+    }
+}
+
+test "DNS refuses a short destination and an unrepresentable length before writing" {
+    let dst = [255u8; 3]
+    assert (try DnsFrame.write(mut dst, message: b"hi")) is .Err(.NoSpace { required: 4 })
+    let huge = [0u8; 65536]
+    assert (try DnsFrame.write(mut dst, message: huge)) is .Err(.TooLong { length: 65536, limit: 65535 })
+    assert std.slice.eq(dst, b"\xff\xff\xff")
+}
+
+test "gRPC preserves arbitrary header bytes and payload boundaries without allocating" (seed: u64) {
+    let dst = [0u8; 518]
+    let message = [seed.to_u8(); 512]
+    let n = seed % 513
+    let flags = (255 - seed % 256).to_u8()
+    let before = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let written = GrpcFrame.write(mut dst, message: message[..n], compressed: flags)?
+    let decoded = GrpcFrame.view(written.bytes())?
+    assert decoded.compressed() == flags && decoded.length().to_u64() == n
+    assert std.slice.eq(decoded.message(), message[..n])
+    assert std.perf.heap_allocs() == before && std.perf.buffer_copies() == copies
+}

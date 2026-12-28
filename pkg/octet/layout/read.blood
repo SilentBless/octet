@@ -1,0 +1,91 @@
+namespace octet
+
+priv fn number(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Number(kind) = f.shape else { fail invalid(f.name, "expected a number") }
+    let value = fetch(mut b, f, raw, at, at)
+    widen(mut b, kind, value)
+}
+
+priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, raw: std.meta.Expr, e: Edges, suffix: u64) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Some(controller) = p.fields[i].controller else { fail invalid(p.fields[i].name, "missing length") }
+    let f = p.fields[controller]
+    let value = number(mut b, f, raw, e.starts[controller])?
+    let scale = if f.role is .Length { unit, .. } { unit } else { 0u64 }
+    let unit = std.meta.u64_lit(mut b, scale)
+    let limit = std.meta.u64_lit(mut b, f.limit)
+    let tail = std.meta.u64_lit(mut b, suffix)
+    let start = e.starts[i]
+    quote { body_end($start, $value, $limit, $unit, $tail)? }
+}
+
+priv fn validator(mut b: std.meta.Builder, callback: std.meta.Def, value: std.meta.Expr) -> std.meta.Expr {
+    let call = std.meta.fn_call(mut b, callback, [std.meta.read_arg(value)])
+    quote { $call? }
+}
+
+priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Types, e: Edges) -> Vec<std.meta.Step> fails { std.meta.Refused } {
+    let src = std.meta.param(mut b, 0)
+    let steps: Vec<std.meta.Step> = []
+    let suffix = p.fixed
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        let at = e.starts[i]
+        let end = e.ends[i]
+        suffix -= f.width
+        if f.shape is .Body {
+            let value = read_extent(mut b, p, i, src, e, suffix)?
+            steps.push(.Let { name: "end${i}", ty: t.size, value })
+        }
+        let checks: Vec<std.meta.Expr> = []
+        if f.role is .Constant(value) {
+            let expected = std.meta.u64_lit(mut b, value)
+            let actual = number(mut b, f, src, at)?
+            checks.push(quote { verify($at, $expected, $actual)? })
+        }
+        if f.validator is .Some(cb) {
+            let value = fetch(mut b, f, src, at, end)
+            checks.push(validator(mut b, cb, value))
+        }
+        for patch in p.patches {
+            if patch.ready != i + 1 { continue }
+            let field = p.fields[patch.index]
+            let .Number(kind) = field.shape else { fail invalid(field.name, "non-numeric checksum") }
+            let pos = e.starts[patch.index]
+            let sum = calculate(mut b, s, patch, src, e.starts, e.ends)?
+            let expected = widen(mut b, kind, sum)
+            let actual = number(mut b, field, src, pos)?
+            checks.push(quote { verify($pos, $expected, $actual)? })
+        }
+        let boundary = i + 1 == p.fields.len() || p.fields[i + 1].shape is .Body
+        if boundary || checks.len() != 0 {
+            let needed = if f.shift != 0 { quote { $at + 1u64 } } else { end }
+            steps.push(.Do { expr: quote { require($src, $needed)? } })
+        }
+        for check in checks { steps.push(.Do { expr: check }) }
+    }
+    for i in 0..p.fields.len() {
+        let field = p.fields[i]
+        if !(field.role is .Total) { continue }
+        let value = number(mut b, field, src, e.starts[i])?
+        let pos = e.starts[i]
+        let total = e.end
+        let limit = std.meta.u64_lit(mut b, field.limit)
+        steps.push(.Do { expr: quote { fit($value, $limit)? } })
+        steps.push(.Do { expr: quote { verify($pos, $total, $value)? } })
+    }
+    steps
+}
+
+priv fn readers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema, p: Plan, t: Types, e: Edges) fails { std.meta.Refused } {
+    let raw = std.meta.param(mut b, 0)
+    let steps = read_steps(mut b, s, p, t, e)?
+    let view = as_view(mut b, p, raw, e)
+    let end = e.end
+    let tail = slice(mut b, raw, end, quote { $raw.len })
+    let read = std.meta.seq(mut b, steps, quote { ($view, $tail) })
+    let pair = std.meta.push_ty(mut b, .Tuple { items: [t.view, t.bytes] })
+    items.push(method("${p.name}.read", [param("src", t.bytes, .Read)], pair, read))
+    steps.push(.Do { expr: quote { exact($raw, $end)? } })
+    let checked = std.meta.seq(mut b, steps, view)
+    items.push(method("${p.name}.view", [param("src", t.bytes, .Read)], t.view, checked))
+}

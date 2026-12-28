@@ -1,0 +1,91 @@
+namespace octet
+
+priv struct Plan {
+    name: str
+    fields: Vec<Field>
+    fixed: u64
+    dynamic: Vec<u64>
+    patches: Vec<Calculation>
+}
+
+priv fn pack(mut fields: Vec<Field>) fails { std.meta.Refused } {
+    let remaining = 8u64
+    for i in 0..fields.len() {
+        let bits = fields[i].bits
+        if bits == 0 {
+            if remaining != 8 { fail invalid(fields[i].name, "incomplete bit group") }
+            continue
+        }
+        if bits > remaining { fail invalid(fields[i].name, "bit field crosses a byte boundary") }
+        if fields[i].role is .Computed { fail invalid(fields[i].name, "checksum requires a whole scalar") }
+        remaining -= bits
+        fields[i].shift = remaining
+        if remaining == 0 { remaining = 8 } else { fields[i].width = 0 }
+    }
+    if remaining != 8 { fail invalid("", "incomplete final bit group") }
+}
+
+priv fn max_value(f: Field) -> u64 {
+    let bits = if f.bits != 0 { f.bits } else { 8 * f.width }
+    if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+}
+
+priv fn link(mut fields: Vec<Field>, dynamic: Vec<u64>) fails { std.meta.Refused } {
+    let total: Option<u64> = .None
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.role is .Input || f.role is .Computed { continue }
+        let max = max_value(f)
+        if f.role is .Constant(value) {
+            if value > max { fail invalid(f.name, "constant exceeds field width") }
+            continue
+        }
+        if f.limit != std.u64.MAX && f.limit > max { fail invalid(f.name, "limit exceeds field width") }
+        let limit = if f.limit < max { f.limit } else { max }
+        if f.role is .Total {
+            if total is .Some(_) { fail invalid(f.name, "duplicate total length") }
+            total = .Some(i)
+        }
+        if f.role is .Length { target, .. } {
+            if fields[target].controller is .Some(_) { fail invalid(f.name, "duplicate length controller") }
+            if !(fields[target].shape is .Body) { fail invalid(f.name, "expected a variable-length target") }
+            fields[target].controller = .Some(i)
+        }
+        fields[i].limit = limit
+    }
+    for i in dynamic {
+        if fields[i].controller is .Some(_) { continue }
+        let .Some(index) = total else { fail invalid(fields[i].name, "byte slice has no length") }
+        if index >= i || i != dynamic[dynamic.len() - 1] { fail invalid(fields[i].name, "ambiguous body length") }
+        fields[i].controller = .Some(index)
+    }
+}
+
+priv fn plan(s: std.meta.Schema, bytes: std.meta.Ty) -> Plan fails { std.meta.Refused } {
+    let target = std.meta.def_info(s, s.target)
+    let .Service { ops, mounts, attrs, .. } = target.shape else { fail invalid("", "declare a service of field getters") }
+    if ops.len() == 0 || mounts.len() != 0 { fail invalid("", "expected fields without mounts") }
+    let order = byte_order("", attrs, .Unset, s)?
+    for a in attrs {
+        let path = std.meta.def_info(s, a.by).path
+        if path != "octet.le" && path != "octet.be" { fail invalid("", "only byte order belongs on the layout") }
+    }
+    let fields = Vec.with_capacity<Field>(ops.len())
+    for i in 0..ops.len() { fields.push(describe(s, ops, i, order, bytes)?) }
+    pack(mut fields)?
+    let fixed = 0u64
+    let dynamic: Vec<u64> = []
+    for i in 0..fields.len() {
+        fixed += fields[i].width
+        if fields[i].shape is .Body { dynamic.push(i) }
+    }
+    link(mut fields, dynamic)?
+    let patches = calculations(s, ops)?
+    for patch in patches {
+        for span in patch.spans {
+            if span.first > 0 && fields[span.first - 1].shift != 0 { fail invalid(fields[patch.index].name, "range starts inside a byte") }
+            if span.past > 0 && fields[span.past - 1].shift != 0 { fail invalid(fields[patch.index].name, "range ends inside a byte") }
+        }
+    }
+    Plan { name: target.name.clone(), fields, fixed, dynamic, patches }
+}

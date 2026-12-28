@@ -1,5 +1,6 @@
 namespace octet
 
+@derive(Copy)
 pub struct Chunks { priv parts: [[u8]] }
 
 pub fn Chunks.borrow(parts: [[u8]]) -> Chunks from {parts} {

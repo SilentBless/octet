@@ -1,0 +1,13 @@
+namespace octet
+
+@derive(Copy)
+pub enum Error {
+    NeedMore { at: u64, missing: u64 }
+    Trailing { at: u64 }
+    TooLong { length: u64, limit: u64 }
+    NoSpace { required: u64 }
+    InvalidLength { at: u64 }
+    UnknownTag { tag: u64 }
+    TooDeep
+    Mismatch { at: u64, expected: u64, actual: u64 }
+}

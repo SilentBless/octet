@@ -1,5 +1,6 @@
 namespace octet
 
+@derive(Copy)
 pub struct ZigZag {
     priv binding: octet.Binding<i64, i64, VarintError>,
 }

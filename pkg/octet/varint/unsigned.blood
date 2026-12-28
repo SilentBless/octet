@@ -8,6 +8,7 @@ pub enum VarintError {
     NoSpace { required: u64 },
 }
 
+@derive(Copy)
 pub struct Uleb128 {
     priv binding: octet.Binding<u64, u64, VarintError>,
 }

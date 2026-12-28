@@ -1,0 +1,42 @@
+namespace wire.numbers
+
+@derive(octet.Layout)
+@octet.be
+service Numbers {
+    fn flags() -> u8
+    fn delta() -> i8
+    fn id() -> u16
+    @octet.le fn offset() -> i16
+    @octet.le fn stamp() -> u32
+    @octet.le fn value() -> i32
+    fn serial() -> u64
+    @octet.le fn balance() -> i64
+    fn gain() -> f32
+    @octet.le fn scale() -> f64
+}
+
+priv const WIRE: [u8; 42] = b"\xa5\xaa\x12\x34\xcc\xed\xef\xcd\xab\x89\xfc\xfc\xfd\xfe\xfe\xdc\xba\x98\x76\x54\x32\x10\xf8\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xc0\x20\x00\x00\x00\x00\x00\x00\x00\x00\xf8\x3f"
+
+test "mixed endian scalar getters decode the packed wire image" {
+    let numbers = Numbers.view(WIRE)?
+    assert numbers.flags() == 0xa5
+    assert numbers.delta() == -0x56
+    assert numbers.id() == 0x1234
+    assert numbers.offset() == -0x1234
+    assert numbers.stamp() == 0x89abcdef
+    assert numbers.value() == -0x01020304
+    assert numbers.serial() == 0xfedcba9876543210
+    assert numbers.balance() == -0x0102030405060708
+    assert numbers.gain() == -2.5f32
+    assert numbers.scale() == 1.5f64
+}
+
+test "mixed endian scalar writes match the wire image without touching the tail" {
+    let dst = [255u8; 43]
+    let numbers = Numbers.write(mut dst,
+        flags: 0xa5, delta: -0x56, id: 0x1234, offset: -0x1234, stamp: 0x89abcdef,
+        value: -0x01020304, serial: 0xfedcba9876543210, balance: -0x0102030405060708,
+        gain: -2.5f32, scale: 1.5f64)?
+    assert std.slice.eq(numbers.bytes(), WIRE)
+    assert dst[42] == 255
+}

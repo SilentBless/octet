@@ -1,0 +1,77 @@
+namespace octet
+
+priv struct Edges {
+    starts: Vec<std.meta.Expr> = []
+    ends: Vec<std.meta.Expr> = []
+    end: std.meta.Expr
+}
+
+priv fn offset(mut b: std.meta.Builder, anchor: Option<std.meta.Expr>, n: u64) -> std.meta.Expr {
+    let add = std.meta.u64_lit(mut b, n)
+    let .Some(base) = anchor else { return add }
+    if n == 0 { base } else { quote { $base + $add } }
+}
+
+// A checked view encodes the final boundary in its own length.
+priv fn edges(mut b: std.meta.Builder, p: Plan, view: Option<std.meta.Expr>) -> Edges {
+    let anchor: Option<std.meta.Expr> = .None
+    let distance = 0u64
+    let suffix = p.fixed
+    let edge = Edges { end: std.meta.u64_lit(mut b, 0) }
+    for i in 0..p.fields.len() {
+        let field = p.fields[i]
+        edge.starts.push(edge.end)
+        distance += field.width
+        suffix -= field.width
+        if field.shape is .Body {
+            if view is .Some(v) {
+                if i == p.dynamic[p.dynamic.len() - 1] {
+                    let tail = std.meta.u64_lit(mut b, suffix)
+                    anchor = .Some(quote { $v.raw.len - $tail })
+                } else {
+                    anchor = .Some(std.meta.field_expr(mut b, v, "end${i}"))
+                }
+            } else {
+                anchor = .Some(std.meta.local(mut b, "end${i}"))
+            }
+            distance = 0
+        }
+        edge.end = offset(mut b, anchor, distance)
+        edge.ends.push(edge.end)
+    }
+    edge
+}
+
+priv fn slice(mut b: std.meta.Builder, base: std.meta.Expr, start: std.meta.Expr, end: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .ByteSlice { base, start, end })
+}
+
+priv fn fetch(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.meta.Expr, end: std.meta.Expr) -> std.meta.Expr {
+    let .Number(kind) = f.shape else { return slice(mut b, raw, at, end) }
+    if f.bits == 0 { return load_scalar(mut b, kind, f.big, raw, at) }
+    let shift = std.meta.u64_lit(mut b, f.shift)
+    let mask = std.meta.u64_lit(mut b, max_value(f))
+    quote { extract_bits($raw, $at, $shift, $mask) }
+}
+
+priv fn as_view(mut b: std.meta.Builder, p: Plan, raw: std.meta.Expr, e: Edges) -> std.meta.Expr {
+    let zero = std.meta.u64_lit(mut b, 0)
+    let span = slice(mut b, raw, zero, e.end)
+    let init: Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: "raw", value: span }]
+    for i in p.dynamic {
+        if i != p.dynamic[p.dynamic.len() - 1] { init.push(std.meta.FieldInit { name: "end${i}", value: e.ends[i] }) }
+    }
+    std.meta.quote_record(mut b, std.meta.emitted_def(1), init)
+}
+
+priv fn getters(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, p: Plan, t: Types) {
+    let v = std.meta.param(mut b, 0)
+    let raw = std.meta.field_expr(mut b, v, "raw")
+    let e = edges(mut b, p, .Some(v))
+    items.push(method("${p.name}.View.bytes", [param("view", t.view, .Read)], t.bytes, raw))
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        let value = fetch(mut b, f, raw, e.starts[i], e.ends[i])
+        items.push(method("${p.name}.View.${f.name}", [param("view", t.view, .Read)], f.ty, value))
+    }
+}

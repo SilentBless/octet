@@ -1,0 +1,69 @@
+namespace octet
+
+/// Declare fields in wire order. `read` consumes one prefix, `view` requires an exact match.
+@deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put,
+    Chunks.borrow, extract_bits, insert_bits,
+    std.u8.to_u64, std.u16.to_u64, std.u32.to_u64,
+    std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
+    std.u8.to_i8, std.u16.to_i16, std.u32.to_i32, std.u64.to_i64,
+    std.i8.to_u8, std.i16.to_u16, std.i32.to_u32, std.i64.to_u64,
+    std.f32.from_bits, std.f64.from_bits, std.f32.to_bits, std.f64.to_bits,
+    std.bytes.load_u16_be, std.bytes.load_u16_le,
+    std.bytes.load_u32_be, std.bytes.load_u32_le,
+    std.bytes.load_u64_be, std.bytes.load_u64_le,
+    std.bytes.store_u16_be_slice, std.bytes.store_u16_le_slice,
+    std.bytes.store_u32_be_slice, std.bytes.store_u32_le_slice,
+    std.bytes.store_u64_be_slice, std.bytes.store_u64_le_slice],
+    outputs: ["struct {T}.Fields", "struct {T}.View", "fn {T}.View.{op}", "fn {T}.View.bytes",
+              "fn {T}.view", "fn {T}.read", "fn {T}.write"])
+pub trait Layout {}
+
+@derive(Copy)
+priv struct Types {
+    bytes: std.meta.Ty
+    size: std.meta.Ty
+    input: std.meta.Ty
+    view: std.meta.Ty
+}
+
+priv fn param(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None }
+}
+
+priv fn method(name: str, move params: Vec<std.meta.ParamSig>, result: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
+    .Fn { name: name.clone(), params: move params, return_type: result, needs: [], overflow: .Default, body }
+}
+
+priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
+    let inputs: Vec<std.meta.StructField> = []
+    let members: Vec<std.meta.StructField> = [std.meta.StructField { name: "raw", ty: t.bytes, private: true }]
+    for f in p.fields {
+        if f.role is .Input { inputs.push(std.meta.StructField { name: f.name.clone(), ty: f.ty }) }
+    }
+    for i in p.dynamic {
+        if i != p.dynamic[p.dynamic.len() - 1] {
+            members.push(std.meta.StructField { name: "end${i}", ty: t.size, private: true })
+        }
+    }
+    [std.meta.Item.Struct { name: "${p.name}.Fields", fields: inputs },
+     std.meta.Item.Struct { name: "${p.name}.View", fields: members }]
+}
+
+@budget(max_steps: 5000000)
+pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let byte = std.meta.push_ty(mut b, .Scalar { kind: .U8 })
+    let t = Types {
+        bytes: std.meta.push_ty(mut b, .Slice { elem: byte }),
+        size: std.meta.u64_ty(mut b),
+        input: std.meta.push_ty(mut b, .Emitted { item: 0 }),
+        view: std.meta.push_ty(mut b, .Emitted { item: 1 }),
+    }
+    let p = plan(s, t.bytes)?
+    let items = records(p, t)
+    let e = edges(mut b, p, .None)
+    getters(mut b, mut items, p, t)
+    readers(mut b, mut items, s, p, t, e)?
+    writers(mut b, mut items, s, p, t, e)?
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

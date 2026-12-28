@@ -1,0 +1,44 @@
+namespace wire.ip
+
+@derive(octet.Layout)
+@octet.be
+service Datagram {
+    @octet.bits(width: 4) @octet.constant(value: 4) fn version() -> u8
+    @octet.bits(width: 4) @octet.constant(value: 5) fn ihl() -> u8
+    @octet.bits(width: 6) fn dscp() -> u8
+    @octet.bits(width: 2) fn ecn() -> u8
+    @octet.total_length fn total() -> u16
+    fn id() -> u16
+    fn fragment() -> u16
+    fn ttl() -> u8
+    fn protocol() -> u8
+    @octet.except(self, payload, using: octet.internet_checksum) fn checksum() -> u16
+    fn source() -> u32
+    fn dest() -> u32
+    fn payload() -> [u8]
+}
+
+test "IPv4 checks both header ranges but excludes the UDP payload" {
+    let dst = [165u8; 28]
+    let frame = Datagram.write(mut dst, dscp: 0, ecn: 0, id: 0x1234, fragment: 0x4000, ttl: 64, protocol: 17,
+        source: 0xc0000201, dest: 0xc6336402, payload: b"\x00\x35\x00\x35\x00\x08\x00\x00")?
+    assert std.slice.eq(frame.bytes(), b"\x45\x00\x00\x1c\x12\x34\x40\x00\x40\x11\x3c\x66\xc0\x00\x02\x01\xc6\x33\x64\x02\x00\x35\x00\x35\x00\x08\x00\x00")
+    assert frame.version() == 4 && frame.ihl() == 5
+    dst[27] = 37
+    assert Datagram.view(dst)?.checksum() == 0x3c66
+    for at in [8u64, 10, 15, 19] {
+        dst[at] ^= 1
+        assert (try Datagram.view(dst)) is .Err(.Mismatch { at: 10, .. })
+        dst[at] ^= 1
+    }
+    dst[0] = 0x46
+    assert (try Datagram.view(dst)) is .Err(.Mismatch { at: 0, expected: 5, actual: 6 })
+}
+
+test "out-of-range ECN cannot spill into DSCP" {
+    let dst = [255u8; 20]
+    let bad = try Datagram.write(mut dst, dscp: 42, ecn: 4, id: 0, fragment: 0, ttl: 64, protocol: 17,
+        source: 0, dest: 0, payload: b"")
+    assert bad is .Err(.TooLong { length: 4, limit: 3 })
+    assert std.slice.eq(dst, [255u8; 20])
+}

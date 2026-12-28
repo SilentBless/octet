@@ -99,3 +99,32 @@ test "in-place fill reserves the variable prefix and trailer under the total lim
     let (frame, tail) = Record.read(dst)?
     assert frame.sequence() == 128 && std.slice.eq(frame.data(), b"abcd") && tail.len == 4
 }
+
+@derive(octet.Layout)
+service BytesValue {
+    @octet.constant(value: 10) fn tag() -> u8
+    @octet.length_of(value, limit: 16384) fn length() -> octet.Uleb128
+    fn value() -> [u8]
+}
+
+test "protobuf bytes retain the next field when the length prefix grows" {
+    let payload = [0x61u8; 16384]
+    let dst = [255u8; 16389]
+    for n in [0u64, 127, 128, 16383, 16384] {
+        let start = if n < 128 { 2u64 } else if n < 16384 { 3u64 } else { 4u64 }
+        let written = BytesValue.write(mut dst, value: payload[..n])?
+        assert written.length() == n && written.bytes().len == start + n
+        if n == 128 { assert std.slice.eq(written.bytes()[..3], b"\x0a\x80\x01") }
+        let (decoded, tail) = BytesValue.read(dst)?
+        assert decoded.length() == n && std.slice.eq(decoded.value(), payload[..n])
+        assert tail.len == dst.len() - start - n && tail[0] == 255
+    }
+}
+
+test "protobuf rejects an oversized length before waiting for the payload" {
+    let _ = BytesValue.read(b"\x0a\x81\x80\x01") catch {
+        octet.Error.TooLong { length: 16385, limit: 16384 } => return
+        _ => ?
+    }
+    assert false
+}

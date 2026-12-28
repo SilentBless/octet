@@ -1,11 +1,14 @@
 namespace octet
 
 @derive(Copy)
+priv enum Varint { None, Unsigned, Signed }
+
+@derive(Copy)
 priv struct Adapter {
     ops: Operations
     input: std.meta.Ty
     output: std.meta.Ty
-    varint: bool = false
+    varint: Varint = .None
 }
 
 @derive(Copy)
@@ -43,7 +46,11 @@ priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, name: str, marker: 
         if args.len() != 3 { break }
         let contract = std.meta.declared_use(s, "octet.Codec")?
         let raise = raise_error(mut b, s, name, args[2])?
-        let varint = codec.path == "octet.Uleb128" || codec.path == "octet.Sleb128" || codec.path == "octet.ZigZag"
+        let varint = match codec.path {
+            "octet.Uleb128" => Varint.Unsigned
+            "octet.Sleb128" | "octet.ZigZag" => Varint.Signed
+            _ => Varint.None
+        }
         return Adapter { input: args[0], output: args[1], varint, ops: .Trait { marker, raise, contract } }
     }
     fail invalid(name, "expected binding: octet.Binding<In, Out, E>")

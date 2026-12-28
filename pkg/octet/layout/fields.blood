@@ -4,6 +4,7 @@ pub trait be {}
 pub trait le {}
 
 /// Count wire bytes of a later field, including any codec prefix or padding.
+/// Use an unsigned scalar or `octet.Uleb128` for the length.
 pub trait length_of {}
 
 /// Store `bias + bytes / unit` and reject partial units. `limit` bounds the stored value.
@@ -82,7 +83,7 @@ priv fn length_role(ops: Vec<std.meta.OpSig>, index: u64, args: Vec<std.meta.Att
         for i in index + 1..ops.len() {
             if ops[i].sig.name == a.key { target = .Some(i); break }
         }
-        if target is .None { fail invalid(name, "length must name a later field") }
+        if target is .None { fail invalid(name, "expected a later field named ${a.key}") }
     }
     let .Some(i) = target else { fail invalid(name, "missing length target") }
     .Length { target: i, unit: unit.to_u64(), bias: bias.to_u64() }
@@ -90,8 +91,14 @@ priv fn length_role(ops: Vec<std.meta.OpSig>, index: u64, args: Vec<std.meta.Att
 
 priv fn set_role(mut field: Field, role: Role) fails { std.meta.Refused } {
     if !(field.role is .Input) { fail invalid(field.name, "conflicting field roles") }
-    let .Number(kind) = field.shape else { fail invalid(field.name, "expected an unsigned integer") }
-    if !unsigned(kind) { fail invalid(field.name, "expected an unsigned integer") }
+    if field.shape is .Number(kind) && unsigned(kind) {
+        field.role = role
+        return
+    }
+    if !(role is .Length { .. }) { fail invalid(field.name, "expected an unsigned integer") }
+    if !(field.shape is .Encoded(a) && a.varint is .Unsigned) {
+        fail invalid(field.name, "expected an unsigned integer or octet.Uleb128")
+    }
     field.role = role
 }
 

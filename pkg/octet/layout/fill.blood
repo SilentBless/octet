@@ -45,6 +45,9 @@ priv fn fill_writer(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>,
     if p.dynamic.len() == 0 { fail invalid("", "Fill requires a variable byte slice") }
     let index = p.dynamic[p.dynamic.len() - 1]
     if !(p.fields[index].shape is .Body) { fail invalid("", "the last variable field must be a byte slice") }
+    if p.fields[index].controller is .Some(c) && dynamic(p.fields[c]) {
+        fail invalid(p.fields[c].name, "Fill needs a fixed-width prefix for the produced bytes")
+    }
     let fields = input_fields(p, .Some(index))
     let args: Vec<std.meta.ParamSig> = [param("dst", t.bytes, .Inout)]
     let header = std.meta.push_ty(mut b, .Emitted { item: items.len() })

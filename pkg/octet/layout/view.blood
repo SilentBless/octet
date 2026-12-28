@@ -52,6 +52,11 @@ priv fn fetch(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.met
     quote { extract_bits($raw, $at, $shift, $mask) }
 }
 
+priv fn decoded_value(mut b: std.meta.Builder, i: u64) -> std.meta.Expr {
+    let pair = std.meta.local(mut b, "decoded${i}")
+    std.meta.field_expr(mut b, pair, "0")
+}
+
 priv fn as_view(mut b: std.meta.Builder, p: Plan, raw: std.meta.Expr, e: Edges, written: Option<std.meta.Expr>) -> std.meta.Expr {
     let span = slice(mut b, raw, e.at[0], e.end)
     let init: Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: "raw", value: span }]
@@ -59,11 +64,9 @@ priv fn as_view(mut b: std.meta.Builder, p: Plan, raw: std.meta.Expr, e: Edges, 
         let f = p.fields[i]
         if f.shape is .Encoded(a) {
             // Only built-in varints guarantee the decoded value is the input, not a borrowed or normalized value.
-            let value = if a.varint && written is .Some(fields) {
-                std.meta.field_expr(mut b, fields, f.name)
-            } else {
-                std.meta.field_expr(mut b, std.meta.local(mut b, "decoded${i}"), "0")
-            }
+            let value = if !(a.varint is .None) && written is .Some(fields) {
+                write_arg(mut b, fields, f, i)
+            } else { decoded_value(mut b, i) }
             init.push(std.meta.FieldInit { name: "value${i}", value })
         }
         if i != p.dynamic[p.dynamic.len() - 1] { init.push(std.meta.FieldInit { name: "end${i}", value: e.at[i + 1] }) }

@@ -17,7 +17,9 @@ priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, controller: u64, e
     }
     let .Length { unit, bias, .. } = f.role else { fail invalid(f.name, "missing length") }
     let src = std.meta.param(mut b, 0)
-    let value = number(mut b, f, src, e.at[controller])?
+    let value = if f.shape is .Encoded(_) {
+        decoded_value(mut b, controller)
+    } else { number(mut b, f, src, e.at[controller])? }
     let base = std.meta.u64_lit(mut b, bias)
     let scale = std.meta.u64_lit(mut b, unit)
     let limit = std.meta.u64_lit(mut b, f.limit)

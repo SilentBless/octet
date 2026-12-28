@@ -1,0 +1,37 @@
+namespace octet
+
+/// Bind a child layout's `size`, `read` and `encode`, or a choice's `size`, `read` and `write`.
+pub trait nested {}
+
+priv fn nested_args(s: std.meta.Schema, attrs: Vec<std.meta.Attr>) -> Option<Vec<std.meta.AttrArg>> {
+    for a in attrs {
+        if std.meta.def_info(s, a.by).path == "octet.nested" { return .Some(a.args.clone()) }
+    }
+    .None
+}
+
+priv fn nested_adapter(s: std.meta.Schema, name: str, marker: std.meta.Ty, def: std.meta.Def,
+                       args: Vec<std.meta.AttrArg>) -> Adapter fails { std.meta.Refused } {
+    let .Some(size) = std.meta.attr_fn(args, "size")? else { fail invalid(name, "missing child size") }
+    let .Some(read) = std.meta.attr_fn(args, "read")? else { fail invalid(name, "missing child reader") }
+    let .Some(write) = std.meta.attr_fn(args, "write")? else { fail invalid(name, "missing child writer") }
+    if args.len() != 3 { fail invalid(name, "expected size, read and write") }
+    let info = std.meta.def_info(s, def)
+    let choice = info.shape is .Enum { .. }
+    let ops = Operations.Nested { size, read, write, choice }
+    if choice { return Adapter { ops, input: marker, output: marker } }
+    let .Struct { fields, .. } = info.shape else { fail invalid(name, "expected a layout Spec or choice") }
+    if fields.len() != 2 || fields[0].name != "input" || fields[1].name != "output" {
+        fail invalid(name, "expected a layout Spec")
+    }
+    Adapter { ops, input: fields[0].ty, output: fields[1].ty }
+}
+
+priv fn nested_read(mut b: std.meta.Builder, read: std.meta.Def, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    let src = args[0].value
+    let call = std.meta.fn_call(mut b, read, args)
+    let child = std.meta.local(mut b, "child")
+    let tail = std.meta.local(mut b, "tail")
+    let pair = quote { ($child, $src.len - $tail.len) }
+    std.meta.tuple_bind(mut b, ["child", "tail"], quote { $call? }, pair)
+}

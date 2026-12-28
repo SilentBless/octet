@@ -1,6 +1,6 @@
 namespace octet
 
-priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: std.meta.Expr) -> Vec<std.meta.Step> {
+priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: std.meta.Expr, sizing: bool) -> Vec<std.meta.Step> {
     let steps: Vec<std.meta.Step> = []
     let suffix = p.fixed
     for i in 0..p.fields.len() {
@@ -25,7 +25,7 @@ priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: 
             let value = quote { advance($at, $width, $tail)? }
             steps.push(.Let { name: "end${i}", ty: t.size, value })
         }
-        if f.validator is .Some(cb) { steps.push(.Do { expr: validator(mut b, cb, arg) }) }
+        if !sizing && f.validator is .Some(cb) { steps.push(.Do { expr: validator(mut b, cb, arg) }) }
     }
     for i in 0..p.fields.len() {
         let f = p.fields[i]
@@ -35,7 +35,8 @@ priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: 
             let scale = std.meta.u64_lit(mut b, unit)
             let limit = std.meta.u64_lit(mut b, f.limit)
             let value = quote { units($start, $end - $start, $scale, $limit)? }
-            steps.push(.Let { name: "length${i}", ty: t.size, value })
+            if sizing { steps.push(.Do { expr: value }) }
+            else { steps.push(.Let { name: "length${i}", ty: t.size, value }) }
         }
         if f.role is .Total {
             let limit = std.meta.u64_lit(mut b, f.limit)
@@ -92,20 +93,18 @@ priv fn writers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.m
     let dst = std.meta.param(mut b, 0)
     let values = std.meta.param(mut b, 1)
     let end = e.end
-    let steps = preflight(mut b, p, t, e, values)
+    let sizing = preflight(mut b, p, t, e, dst, true)
+    let size = std.meta.seq(mut b, sizing, quote { buffer_size(0u64, $end)? })
+    items.push(method("${p.name}.size", [param("fields", t.input, .Read)], t.size, size))
+    let steps = preflight(mut b, p, t, e, values, false)
     steps.push(.Do { expr: quote { room($dst, $end)? } })
     let writes = stores(mut b, s, p, e, dst, values)?
+    let encoded = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, end))
+    let params: Vec<std.meta.ParamSig> = [param("dst", t.bytes, .Inout), param("fields", t.input, .Read)]
+    items.push(method("${p.name}.encode", move params, t.size, encoded))
     for i in p.dynamic {
         let .Encoded(a) = p.fields[i].shape else { continue }
-        let span = slice(mut b, dst, e.starts[i], e.ends[i])
-        let call = codec_call(mut b, a, "read", [std.meta.read_arg(span)])
-        let pair = std.meta.push_ty(mut b, .Tuple { items: [a.output, t.size] })
-        writes.push(.Let { name: "decoded${i}", ty: pair, value: call })
-        let decoded = std.meta.local(mut b, "decoded${i}")
-        let count = std.meta.field_expr(mut b, decoded, "1")
-        let at = e.starts[i]
-        let next = e.ends[i]
-        writes.push(.Do { expr: quote { verify($at, $next - $at, $count)? } })
+        decode_exact(mut b, mut writes, t, a, dst, e, i)
     }
     let result = as_view(mut b, p, dst, e)
     let body = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, result))

@@ -2,7 +2,7 @@ namespace octet
 
 /// Declare fields in wire order. `read` consumes one prefix, `view` requires an exact match.
 @deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put,
-    Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, std.Result,
+    Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, std.Result, buffer_size,
     std.u8.to_u64, std.u16.to_u64, std.u32.to_u64,
     std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
     std.u8.to_i8, std.u16.to_i16, std.u32.to_i32, std.u64.to_i64,
@@ -15,6 +15,7 @@ namespace octet
     std.bytes.store_u32_be_slice, std.bytes.store_u32_le_slice,
     std.bytes.store_u64_be_slice, std.bytes.store_u64_le_slice],
     outputs: ["struct {T}.Fields", "struct {T}.View", "fn {T}.View.{op}", "fn {T}.View.bytes",
+              "struct {T}.Spec", "fn {T}.size", "fn {T}.encode",
               "fn {T}.view", "fn {T}.read", "fn {T}.write"])
 pub trait Layout {}
 
@@ -50,7 +51,11 @@ priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
         }
     }
     [std.meta.Item.Struct { name: "${p.name}.Fields", fields: inputs },
-     std.meta.Item.Struct { name: "${p.name}.View", fields: members }]
+     std.meta.Item.Struct { name: "${p.name}.View", fields: members },
+     std.meta.Item.Struct { name: "${p.name}.Spec", fields: [
+         std.meta.StructField { name: "input", ty: t.input, private: true },
+         std.meta.StructField { name: "output", ty: t.view, private: true },
+     ] }]
 }
 
 @budget(max_steps: 5000000)

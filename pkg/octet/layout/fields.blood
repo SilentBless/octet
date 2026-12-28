@@ -117,6 +117,9 @@ priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i
                 if a.args.len() != 1 || f.validator is .Some(_) { fail invalid(f.name, "expected one validator") }
                 f.validator = .Some(callback)
             }
+            "octet.nested" => {
+                if !(f.shape is .Encoded(_)) { fail invalid(f.name, "expected a nested layout or choice") }
+            }
             "octet.over" | "octet.except" | "octet.before_self" => set_role(mut f, .Computed)?
             _ => fail invalid(f.name, "unrecognized layout attribute")
         }
@@ -155,7 +158,11 @@ priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.
             if !(std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }) { fail invalid(f.name, "expected a byte slice") }
         }
         .Named { def, .. } => {
-            let a = adapter(mut b, s, sig.name, sig.return_type, def)?
+            let a = if nested_args(s, op.attrs) is .Some(args) {
+                nested_adapter(s, sig.name, sig.return_type, def, args)?
+            } else {
+                adapter(mut b, s, sig.name, sig.return_type, def)?
+            }
             f.shape = .Encoded(a)
             f.ty = a.output
         }

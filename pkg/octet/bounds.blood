@@ -60,3 +60,10 @@ priv fn checked_extent(src: [u8], at: u64, count: u64, suffix: u64) -> u64 fails
     if count > src.len - at { fail .InvalidLength { at } }
     advance(at, count, suffix)?
 }
+
+@inline
+priv fn buffer_size(start: u64, count: u64) -> u64 fails { Error } {
+    let limit = std.i64.MAX.to_u64()
+    if start > limit || count > limit - start { fail .InvalidLength { at: start } }
+    start + count
+}

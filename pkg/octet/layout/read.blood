@@ -32,11 +32,16 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
         let at = e.starts[i]
         let end = e.ends[i]
         suffix -= f.width
-        if f.shape is .Body {
+        if f.controller is .Some(_) {
             let value = read_extent(mut b, p, i, src, e, suffix)?
             steps.push(.Let { name: "end${i}", ty: t.size, value })
+            if f.shape is .Encoded(a) {
+                steps.push(.Do { expr: quote { require($src, $end)? } })
+                decode_exact(mut b, mut steps, t, a, src, e, i)
+            }
+        } else if f.shape is .Encoded(a) {
+            decode(mut b, mut steps, t, a, src, at, i, suffix)
         }
-        if f.shape is .Encoded(a) { decode(mut b, mut steps, t, a, src, at, i, suffix) }
         let checks: Vec<std.meta.Expr> = []
         if f.role is .Constant(value) {
             let expected = std.meta.u64_lit(mut b, value)

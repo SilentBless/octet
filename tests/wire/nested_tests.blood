@@ -1,0 +1,75 @@
+namespace wire.nested
+
+@derive(octet.Layout)
+@octet.le
+service Request {
+    @octet.constant(value: 0xbe7e8ef1) fn constructor() -> u32
+    fn nonce() -> [u8; 16]
+}
+
+@derive(octet.Layout)
+@octet.le
+service Plain {
+    @octet.constant(value: 0) fn auth_key_id() -> u64
+    fn message_id() -> u64
+    @octet.length_of(body) fn length() -> u32
+    @octet.nested(read: Request.read, write: Request.encode, size: Request.size)
+    fn body() -> Request.Spec
+}
+
+const NONCE: [u8; 16] = b"0123456789abcdef"
+const WIRE: [u8; 40] = b"\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x65\x14\x00\x00\x00\xf1\x8e\x7e\xbe0123456789abcdef"
+
+test "MTProto plain message derives its body length and keeps the transport tail" {
+    let dst = [255u8; 41]
+    let message = Plain.write(mut dst, message_id: 0x6500000000000004, body: .{ nonce: NONCE })?
+    assert std.slice.eq(message.bytes(), WIRE)
+    let (decoded, tail) = Plain.read(dst)?
+    assert std.slice.eq(decoded.body().nonce(), NONCE)
+    assert std.slice.eq(tail, b"\xff")
+}
+
+test "MTProto child cannot consume past the declared body or leave bytes in it" {
+    let dst = [0u8; 41]
+    let _ = std.slice.copy_bytes(mut dst, WIRE)
+    dst[16] = 19
+    assert (try Plain.read(dst)) is .Err(.NeedMore { missing: 1, .. })
+    dst[16] = 21
+    assert (try Plain.read(dst)) is .Err(.Mismatch { expected: 21, actual: 20, .. })
+    dst[16] = 20
+    dst[20] = 0
+    assert (try Plain.read(dst)) is .Err(.Mismatch { at: 0, .. })
+}
+
+@derive(Copy, octet.Choice)
+@octet.Choice(le)
+enum Instruction {
+    @octet.Choice(tag: 1) Push(i32)
+    @octet.Choice(tag: 2) Add
+}
+
+@derive(octet.Layout)
+@octet.le
+service Location {
+    fn line() -> u16
+    fn column() -> u16
+}
+
+@derive(octet.Layout)
+service Step {
+    @octet.nested(read: Location.read, write: Location.encode, size: Location.size)
+    fn location() -> Location.Spec
+    @octet.nested(read: Instruction.read, write: Instruction.write, size: Instruction.size)
+    fn instruction() -> Instruction
+    fn sequence() -> octet.Uleb128
+}
+
+test "VM step tracks boundaries across fixed layouts, choices and varints" {
+    let dst = [0u8; 12]
+    let written = Step.encode(mut dst, location: .{ line: 42, column: 7 }, instruction: .Push(-2), sequence: 128)?
+    assert written == 11
+    assert std.slice.eq(dst[..written], b"\x2a\x00\x07\x00\x01\xfe\xff\xff\xff\x80\x01")
+    let (step, tail) = Step.read(dst)?
+    assert step.location().column() == 7 && step.instruction() is .Push(-2)
+    assert step.sequence() == 128 && tail.len == 1
+}

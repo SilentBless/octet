@@ -2,6 +2,7 @@ namespace octet
 
 /// Declare fields in wire order. `read` consumes one prefix, `view` requires an exact match.
 @deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put,
+    std.Vec, grow, rollback, output,
     Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, std.Result, buffer_size,
     std.u8.to_u64, std.u16.to_u64, std.u32.to_u64,
     std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
@@ -16,8 +17,21 @@ namespace octet
     std.bytes.store_u64_be_slice, std.bytes.store_u64_le_slice],
     outputs: ["struct {T}.Fields", "struct {T}.View", "fn {T}.View.{op}", "fn {T}.View.bytes",
               "struct {T}.Spec", "fn {T}.size", "fn {T}.encode",
+              "fn {T}.append",
               "fn {T}.view", "fn {T}.read", "fn {T}.write"])
 pub trait Layout {}
+
+/// Fill the last variable byte slice in place. A failed callback may change its scratch space.
+@deriver(derive_fill, uses: [verify, fit, advance, units, put, capacity, filled,
+    Chunks.borrow, insert_bits, Codec, std.Result,
+    std.u8.to_u64, std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
+    std.i8.to_u8, std.i16.to_u16, std.i32.to_u32, std.i64.to_u64,
+    std.f32.to_bits, std.f64.to_bits,
+    std.bytes.store_u16_be_slice, std.bytes.store_u16_le_slice,
+    std.bytes.store_u32_be_slice, std.bytes.store_u32_le_slice,
+    std.bytes.store_u64_be_slice, std.bytes.store_u64_le_slice],
+    outputs: ["struct {T}.Header", "fn {T}.write_with"])
+pub trait Fill {}
 
 @derive(Copy)
 priv struct Types {
@@ -58,21 +72,36 @@ priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
      ] }]
 }
 
-@budget(max_steps: 5000000)
-pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
-    let b = std.meta.builder(s)
+priv fn types(mut b: std.meta.Builder) -> Types {
     let byte = std.meta.push_ty(mut b, .Scalar { kind: .U8 })
-    let t = Types {
+    Types {
         bytes: std.meta.push_ty(mut b, .Slice { elem: byte }),
         size: std.meta.u64_ty(mut b),
         input: std.meta.push_ty(mut b, .Emitted { item: 0 }),
         view: std.meta.push_ty(mut b, .Emitted { item: 1 }),
     }
+}
+
+@budget(max_steps: 5000000)
+pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let t = types(mut b)
     let p = plan(mut b, s, t.bytes)?
     let items = records(p, t)
     let e = edges(mut b, p, .None)
     getters(mut b, mut items, p, t)
     readers(mut b, mut items, s, p, t, e)?
     writers(mut b, mut items, s, p, t, e)?
-    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+    std.meta.items(b, items)
+}
+
+@budget(max_steps: 5000000)
+pub fn derive_fill(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let t = types(mut b)
+    let p = plan(mut b, s, t.bytes)?
+    let items: Vec<std.meta.Item> = []
+    let e = edges(mut b, p, .None)
+    fill_writer(mut b, mut items, s, p, t, e)?
+    std.meta.items(b, items)
 }

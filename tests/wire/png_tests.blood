@@ -11,7 +11,7 @@ priv fn check_kind(kind: [u8]) fails { Invalid } {
     }
 }
 
-@derive(octet.Layout)
+@derive(octet.Layout, octet.Fill)
 @octet.be
 service Chunk {
     @octet.length_of(data, limit: 2147483647) fn length() -> u32
@@ -56,4 +56,15 @@ test "PNG validates input before writing any bytes" {
 test "PNG rejects a forbidden length before waiting for the payload" {
     let _ = Chunk.read(b"\x80\x00\x00\x00IDAT") catch { octet.Error.TooLong { .. } => return, _ => ? }
     assert false
+}
+
+test "PNG fills the final buffer once and patches the CRC after the actual payload" {
+    let dst = [255u8; 27]
+    let n = Chunk.write_with(mut dst, kind: b"IHDR") { mut body =>
+        assert body.len == 15
+        let _ = std.slice.copy_bytes(mut body, IHDR[8..21])
+        13u64
+    }?
+    assert n == 25 && std.slice.eq(dst[..n], IHDR)
+    assert dst[25] == 255
 }

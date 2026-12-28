@@ -32,7 +32,7 @@ priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, controller: u64, e
 
 priv fn validator(mut b: std.meta.Builder, callback: std.meta.Def, value: std.meta.Expr) -> std.meta.Expr {
     let call = std.meta.fn_call(mut b, callback, [std.meta.read_arg(value)])
-    quote { $call? }
+    quote { let _: () = $call?; () }
 }
 
 priv fn check_patch(mut b: std.meta.Builder, t: Types, p: Plan, e: Edges,

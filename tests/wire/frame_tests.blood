@@ -114,3 +114,19 @@ test "append rolls back a failed patch and can immediately reuse the buffer" {
     }
     assert false
 }
+
+@derive(octet.Layout)
+service Quota {
+    @octet.length_of(limit) fn length() -> u8
+    @octet.count_of(unit, bias: 1) fn count() -> u8
+    fn limit() -> [u8]
+    fn unit() -> [u8]
+}
+
+test "length attributes distinguish field names from numeric options" {
+    let dst = [0u8; 7]
+    let quota = Quota.write(mut dst, limit: b"512", unit: b"MB")?
+    assert std.slice.eq(quota.bytes(), b"\x03\x03512MB")
+    let decoded = Quota.view(dst)?
+    assert std.slice.eq(decoded.limit(), b"512") && std.slice.eq(decoded.unit(), b"MB")
+}

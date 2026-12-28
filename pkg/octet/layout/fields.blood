@@ -15,7 +15,8 @@ pub trait total_length {}
 
 pub trait constant {}
 
-/// Run a fallible check on an input field when reading and before storing its value.
+/// Use `fn check(value: T) fails { E }`. Reject with `fail`, not a boolean return value.
+/// Runs on read and before storing the input. `size` does not run validators.
 pub trait validate {}
 
 @derive(Copy)
@@ -69,24 +70,31 @@ priv fn flag(a: std.meta.AttrArg) -> bool {
     a.value is .Bool { value: true }
 }
 
-priv fn length_role(ops: Vec<std.meta.OpSig>, index: u64, args: Vec<std.meta.AttrArg>, count: bool) -> Role fails { std.meta.Refused } {
-    let name = ops[index].sig.name
-    let unit = if count { std.meta.attr_int(args, "unit", 1)? } else { 1i64 }
-    if unit <= 0 { fail invalid(name, "element width must be positive") }
-    let bias = if count { std.meta.attr_int(args, "bias", 0)? } else { 0i64 }
-    if bias < 0 { fail invalid(name, "count bias must be nonnegative") }
+priv fn length_role(mut f: Field, ops: Vec<std.meta.OpSig>, index: u64,
+                    args: Vec<std.meta.AttrArg>, count: bool) fails { std.meta.Refused } {
     let target: Option<u64> = .None
+    let unit = 1u64
+    let bias = 0u64
     for a in args {
-        if a.key == "limit" { continue }
-        if count && (a.key == "unit" || a.key == "bias") { continue }
-        if !flag(a) || target is .Some(_) { fail invalid(name, "expected one field name") }
-        for i in index + 1..ops.len() {
-            if ops[i].sig.name == a.key { target = .Some(i); break }
+        if flag(a) {
+            if target is .Some(_) { fail invalid(f.name, "expected one field name") }
+            for i in index + 1..ops.len() {
+                if ops[i].sig.name == a.key { target = .Some(i); break }
+            }
+            if target is .None { fail invalid(f.name, "expected a later field named ${a.key}") }
+            continue
         }
-        if target is .None { fail invalid(name, "expected a later field named ${a.key}") }
+        let .Int { value } = a.value else { fail invalid(f.name, "expected a field name or integer option") }
+        if value < 0 { fail invalid(f.name, "negative ${a.key}") }
+        if a.key == "limit" { f.limit = value.to_u64() }
+        else if count && a.key == "bias" { bias = value.to_u64() }
+        else if count && a.key == "unit" {
+            if value == 0 { fail invalid(f.name, "element width must be positive") }
+            unit = value.to_u64()
+        } else { fail invalid(f.name, "unknown length option ${a.key}") }
     }
-    let .Some(i) = target else { fail invalid(name, "missing length target") }
-    .Length { target: i, unit: unit.to_u64(), bias: bias.to_u64() }
+    let .Some(i) = target else { fail invalid(f.name, "missing length target") }
+    set_role(mut f, .Length { target: i, unit, bias })?
 }
 
 priv fn set_role(mut field: Field, role: Role) fails { std.meta.Refused } {
@@ -125,11 +133,10 @@ priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i
             }
             "octet.constant" => set_role(mut f, .Constant(integer_arg(f.name, a.args, "value")?))?
             "octet.length_of" | "octet.count_of" => {
-                let role = length_role(ops, index, a.args, path == "octet.count_of")?
-                set_role(mut f, role)?
+                length_role(mut f, ops, index, a.args, path == "octet.count_of")?
             }
             "octet.total_length" => {
-                for arg in a.args { if arg.key != "limit" { fail invalid(f.name, "expected only a length limit") } }
+                if !a.args.is_empty() { f.limit = integer_arg(f.name, a.args, "limit")? }
                 set_role(mut f, .Total)?
             }
             "octet.validate" => {
@@ -145,11 +152,6 @@ priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i
                 patches.push(calculation(ops, index, path, a.args)?)
             }
             _ => fail invalid(f.name, "unrecognized layout attribute")
-        }
-        if (f.role is .Length { .. } || f.role is .Total) && std.meta.has_attr(a.args, "limit")? {
-            let limit = std.meta.attr_int(a.args, "limit", -1)?
-            if limit < 0 { fail invalid(f.name, "negative length limit") }
-            f.limit = limit.to_u64()
         }
     }
     if order is .Unset { order = default_order }

@@ -31,7 +31,7 @@ priv fn range_selection(ops: Vec<std.meta.OpSig>, index: u64, path: str, args: V
     if args.len() == 1 { fail invalid(field, "expected at least one range field") }
     let selected = Vec.filled<bool>(ops.len(), inverse)
     for a in args {
-        if a.key == "using" || a.key == "try_using" { continue }
+        if a.value is .Fn { .. } { continue }
         if !flag(a) { fail invalid(field, "expected a positional field name") }
         let at = range_field_index(ops, index, a.key)?
         if selected[at] != inverse {
@@ -65,15 +65,19 @@ priv fn merge_range_fields(selected: Vec<bool>) -> Vec<CalculationSpan> {
 }
 
 priv fn calculation(ops: Vec<std.meta.OpSig>, index: u64, path: str, args: Vec<std.meta.AttrArg>) -> Calculation fails { std.meta.Refused } {
-    let using = std.meta.attr_fn(args, "using")?
-    let try_using = std.meta.attr_fn(args, "try_using")?
-    let (callback, fallible) = match (using, try_using) {
-        (.Some(f), .None) => (f, false)
-        (.None, .Some(f)) => (f, true)
-        _ => fail invalid(ops[index].sig.name, "expected exactly one of using or try_using")
+    let callback: Option<std.meta.Def> = .None
+    let fallible = false
+    for a in args {
+        let .Fn { def } = a.value else { continue }
+        if callback is .Some(_) || (a.key != "using" && a.key != "try_using") {
+            fail invalid(ops[index].sig.name, "expected exactly one of using or try_using")
+        }
+        callback = .Some(def)
+        fallible = a.key == "try_using"
     }
+    let .Some(using) = callback else { fail invalid(ops[index].sig.name, "missing using or try_using callback") }
     let spans = range_selection(ops, index, path, args)?
-    Calculation { index, ready: 0, spans, callback, fallible }
+    Calculation { index, ready: 0, spans, callback: using, fallible }
 }
 
 priv fn calculation_ready(c: Calculation, ready: Vec<u64>) -> u64 {

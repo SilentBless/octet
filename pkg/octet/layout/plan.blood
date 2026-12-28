@@ -32,7 +32,11 @@ priv fn max_value(f: Field) -> u64 {
     if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
 }
 
-priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, fixed: u64) -> Option<u64> fails { std.meta.Refused } {
+priv fn is_varint(f: Field) -> bool {
+    f.shape is .Encoded(a) && !(a.varint is .None)
+}
+
+priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, minimum: u64) -> Option<u64> fails { std.meta.Refused } {
     let total: Option<u64> = .None
     for i in 0..fields.len() {
         let f = fields[i]
@@ -46,13 +50,16 @@ priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, fixed: u64) -> Option<u
         let limit = std.num.min(f.limit, max)
         if f.role is .Total {
             if total is .Some(_) { fail invalid(f.name, "duplicate total length") }
-            if fixed > limit { fail invalid(f.name, "fixed fields exceed total length limit") }
+            if minimum > limit { fail invalid(f.name, "minimum frame size exceeds total length limit") }
             total = .Some(i)
         }
-        if f.role is .Length { target, bias, .. } {
+        if f.role is .Length { target, bias, unit } {
             if bias > limit { fail invalid(f.name, "count bias exceeds field limit") }
             if fields[target].controller is .Some(_) { fail invalid(f.name, "duplicate length controller") }
             if !dynamic(fields[target]) { fail invalid(f.name, "expected a variable-length target") }
+            if is_varint(fields[target]) && (bias == limit || unit > 10) {
+                fail invalid(f.name, "varints require between one and ten wire bytes")
+            }
             if dynamic(f) && !(fields[target].role is .Input) {
                 fail invalid(f.name, "a variable prefix must measure an input field")
             }
@@ -70,7 +77,7 @@ priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, fixed: u64) -> Option<u
     total
 }
 
-priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty) -> Plan fails { std.meta.Refused } {
+priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty, embedded: bool) -> Plan fails { std.meta.Refused } {
     let target = std.meta.def_info(s, s.target)
     let .Service { ops, mounts, attrs, .. } = target.shape else { fail invalid("", "declare a service of field getters") }
     if ops.len() == 0 || mounts.len() != 0 { fail invalid("", "expected fields without mounts") }
@@ -83,12 +90,19 @@ priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty) ->
     for i in 0..ops.len() { fields.push(describe(mut b, s, ops, i, order, bytes, mut pending)?) }
     pack(mut fields)?
     let fixed = 0u64
+    let varints = 0u64
     let variable: Vec<u64> = []
     for i in 0..fields.len() {
-        fixed += fields[i].width
-        if dynamic(fields[i]) { variable.push(i) }
+        let f = fields[i]
+        fixed += f.width
+        if !dynamic(f) { continue }
+        if embedded && f.shape is .Encoded(a) && !a.reports_need_more {
+            fail invalid(f.name, "this codec adds errors beyond octet.Error; use octet.Layout and bind @octet.nested on the parent field")
+        }
+        if is_varint(f) { varints += 1 }
+        variable.push(i)
     }
-    let total = link(mut fields, variable, fixed)?
+    let total = link(mut fields, variable, fixed + varints)?
     let patches = schedule(fields, move pending)?
     Plan { name: target.name.clone(), fields, fixed, dynamic: variable, total, patches }
 }

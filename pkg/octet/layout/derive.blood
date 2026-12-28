@@ -87,7 +87,7 @@ priv fn types(mut b: std.meta.Builder, s: std.meta.Schema) -> Types fails { std.
 pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let t = types(mut b, s)?
-    let p = plan(mut b, s, t.bytes)?
+    let p = plan(mut b, s, t.bytes, t.embedded)?
     let items = records(mut b, p, t)
     let e = edges(mut b, p, .None)
     getters(mut b, mut items, p, t)
@@ -101,7 +101,7 @@ pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
 pub fn derive_fill(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let t = types(mut b, s)?
-    let p = plan(mut b, s, t.bytes)?
+    let p = plan(mut b, s, t.bytes, false)?
     let items: Vec<std.meta.Item> = []
     let e = edges(mut b, p, .None)
     fill_writer(mut b, mut items, p, t, e)?

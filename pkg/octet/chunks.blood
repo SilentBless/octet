@@ -1,0 +1,47 @@
+namespace octet
+
+pub struct Chunks { priv parts: [[u8]] }
+
+pub fn Chunks.borrow(parts: [[u8]]) -> Chunks from {parts} {
+    Chunks { parts }
+}
+
+pub fn Chunks.fold<S: Copy>(chunks: Chunks, seed: S, step: (S, [u8]) -> S from {}) -> S {
+    let state = seed.clone()
+    for part in chunks.parts {
+        if part.len != 0 { state = step(state, part) }
+    }
+    state
+}
+
+pub fn Chunks.visit(chunks: Chunks, step: [u8] -> ()) {
+    for part in chunks.parts {
+        if part.len != 0 { step(part) }
+    }
+}
+
+pub fn crc32(chunks: Chunks) -> u32 {
+    chunks.fold(0u32, std.hash.crc32_from)
+}
+
+priv fn sum_words(sum: u32, part: [u8], odd: bool) -> (u32, bool) {
+    let acc = sum
+    let i = 0u64
+    if odd {
+        acc += part[0].to_u32()
+        i = 1
+    }
+    while part.len - i >= 2 {
+        acc += (part[i].to_u32() << 8) | part[i + 1].to_u32()
+        acc = (acc & 0xFFFF) + (acc >> 16)
+        i += 2
+    }
+    let trailing = i < part.len
+    if trailing { acc += part[i].to_u32() << 8 }
+    ((acc & 0xFFFF) + (acc >> 16), trailing)
+}
+
+pub fn internet_checksum(chunks: Chunks) -> u16 {
+    let (sum, _) = chunks.fold((0u32, false)) { state, part => sum_words(state.0, part, state.1) }
+    sum.to_u16() ^ 0xFFFFu16
+}

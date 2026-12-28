@@ -3,10 +3,11 @@ namespace octet
 /// Choose `le` or `be` on the enum and assign each variant an explicit byte tag.
 /// `framed` adds one byte of payload length after the tag. A framed enum may
 /// declare one `unknown` variant `(u8, [u8])` to borrow unrecognized payloads.
-/// `read` returns the unused suffix. `view` rejects it. Only `write` validates
-/// that a manually constructed unknown value has a representable wire format.
+/// `read` returns the unused suffix. `view` requires an exact match.
+/// Pass `decode` directly to `choice.walk` for a `Result` with the value and consumed width.
+/// Only `write` validates that a manually constructed unknown value has a representable wire format.
 @deriver(derive_choice, attrs: ChoiceAttrs,
-    uses: [octet.Error, require, exact, room,
+    uses: [octet.Error, std.Result, require, exact, room,
            frame_end, frame_matches, write_unknown,
            std.f32.from_bits, std.f64.from_bits, std.f32.to_bits, std.f64.to_bits,
            std.u8.to_i8, std.i8.to_u8, std.i16.to_u16, std.i32.to_u32, std.i64.to_u64, std.u8.to_u64,
@@ -15,7 +16,7 @@ namespace octet
            std.bytes.load_u64_le, std.bytes.load_u64_be, std.u64.to_i64,
            std.bytes.store_u16_le_slice, std.bytes.store_u16_be_slice, std.bytes.store_u32_le_slice,
            std.bytes.store_u32_be_slice, std.bytes.store_u64_le_slice, std.bytes.store_u64_be_slice],
-    outputs: ["fn {T}.read", "fn {T}.view", "fn {T}.write", "fn {T}.size"])
+    outputs: ["fn {T}.read", "fn {T}.decode", "fn {T}.view", "fn {T}.write", "fn {T}.size"])
 pub trait Choice {}
 
 priv fn choice_byte(mut b: std.meta.Builder, byte: u8) -> std.meta.Expr {
@@ -142,27 +143,30 @@ pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let span = std.meta.push_ty(mut b, .Slice { elem: byte })
     let size = std.meta.u64_ty(mut b)
     let pair = std.meta.push_ty(mut b, .Tuple { items: [choice, span] })
+    let node = std.meta.push_ty(mut b, .Tuple { items: [choice, size] })
+    let result_def = std.meta.declared_use(s, "std.Result")?
+    let err = std.meta.named_ty(mut b, std.meta.declared_use(s, "octet.Error")?)
+    let decoded = std.meta.push_ty(mut b, .Named { def: result_def, args: [node, err] })
     let src = std.meta.param(mut b, 0)
     let value = std.meta.param(mut b, 1)
     let tag = std.meta.local(mut b, "tag")
     let frame = std.meta.local(mut b, "frame")
     let consumed = std.meta.local(mut b, "consumed")
     let result = std.meta.local(mut b, "decoded")
-    let decode = choice_decode(mut b, s.target, config, src, tag, frame)
+    let payload = choice_decode(mut b, s.target, config, src, tag, frame)
+    let tagged = std.meta.let_expr(mut b, "tag", byte, quote { $src[0u64] }, payload)
+    let decode = choice_header(mut b, config.framed, src, size, tagged)
+    let wrapped = std.meta.push_expr(mut b, .FailValue { value: decode, on_fail: .Result { result: decoded } })
     let tail = slice(mut b, src, consumed, quote { $src.len })
     let read = std.meta.tuple_bind(mut b, ["decoded", "consumed"], decode, quote { ($result, $tail) })
     let view = std.meta.tuple_bind(mut b, ["decoded", "consumed"], decode,
         quote { exact($src, $consumed)?; $result })
-    let tag_byte = quote { $src[0u64] }
-    let read_tagged = std.meta.let_expr(mut b, "tag", byte, tag_byte, read)
-    let view_tagged = std.meta.let_expr(mut b, "tag", byte, tag_byte, view)
-    let read_body = choice_header(mut b, config.framed, src, size, read_tagged)
-    let view_body = choice_header(mut b, config.framed, src, size, view_tagged)
     let write_body = choice_encode(mut b, s.target, config, value, .Some(src))
     let size_body = choice_encode(mut b, s.target, config, src, .None)
     std.meta.items(b, [
-        method("${name}.read", [param("src", span, .Read)], pair, read_body),
-        method("${name}.view", [param("src", span, .Read)], choice, view_body),
+        method("${name}.read", [param("src", span, .Read)], pair, read),
+        method("${name}.decode", [param("src", span, .Read)], decoded, wrapped),
+        method("${name}.view", [param("src", span, .Read)], choice, view),
         method("${name}.write", [param("dst", span, .Inout), param("value", choice, .Read)], size, write_body),
         method("${name}.size", [param("value", choice, .Read)], size, size_body),
     ])

@@ -10,36 +10,39 @@ pub fn Frame.new<T: Copy>(opcode: T) -> Frame<T> {
     Frame { opcode, siblings: 0 }
 }
 
-// Decode returns (opcode, byte width, arity). Visit runs after the opcode's children.
-// Decode error positions are relative to its input. Walk rebases them to src.
-// The root counts as one level. Stack slots hold only unfinished ancestors.
+/// Decode returns (opcode, byte width). Arity counts direct children. Visit runs after them.
+/// Walk rebases decode errors to `src` and propagates visitor failures unchanged.
+/// The root counts as one level. Stack slots hold only unfinished ancestors.
+@inline
 pub fn walk<T: Copy>(src: [u8], mut stack: [Frame<T>], limit: u64,
-                    decode: ([u8]) -> Result<(T, u64, u64), octet.Error>,
-                    visit: (T) -> Result<(), octet.Error>) -> u64 fails { octet.Error } {
+                    decode: ([u8]) -> Result<(T, u64), octet.Error>, arity_of: (T) -> u64,
+                    visit: (T) -> () fails E) -> u64 fails { octet.Error, E } {
     let rest = src
     let depth = 0u64
     while depth < limit {
-        let (opcode, width, arity) = match decode(rest) {
+        let (opcode, width) = match decode(rest) {
             .Ok(node) => node
             .Err(error) => fail at_offset(error, src.len - rest.len)
         }
         if width == 0 || width > rest.len { fail .InvalidLength { at: src.len - rest.len } }
         rest = rest[width..]
+        let arity = arity_of(opcode)
         if arity != 0 {
             if depth >= stack.len { fail .TooDeep }
             stack[depth] = Frame { opcode, siblings: arity - 1 }
             depth += 1
             continue
         }
-        visit(opcode)?
+        let current = move opcode
         loop {
+            visit(current)?
             if depth == 0 { return src.len - rest.len }
             let parent = depth - 1
             if stack[parent].siblings != 0 {
                 stack[parent].siblings -= 1
                 break
             }
-            visit(stack[parent].opcode)?
+            current = stack[parent].opcode.clone()
             depth = parent
         }
     }

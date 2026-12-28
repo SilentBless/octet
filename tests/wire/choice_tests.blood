@@ -92,23 +92,15 @@ enum Op {
     @octet.Choice(tag: 4) Neg
 }
 
-priv fn decode(src: [u8]) -> Result<(Op, u64, u64), octet.Error> {
-    try {
-        let (op, rest) = Op.read(src)?
-        let arity = arity_of(op)
-        (op, src.len - rest.len, arity)
-    }
-}
-
 priv fn arity_of(op: Op) -> u64 {
     match op { .Literal(_) => 0u64, .Neg => 1u64, .Add | .Multiply => 2u64 }
 }
 
-priv fn apply(op: Op, mut values: [i32], mut top: u64) -> Result<(), octet.Error> {
+priv fn apply(op: Op, mut values: [i32], mut top: u64) fails { octet.Error } {
     let arity = arity_of(op)
-    if top < arity { return .Err(.InvalidLength { at: 0 }) }
+    if top < arity { fail .InvalidLength { at: 0 } }
     let at = top - arity
-    if at == values.len { return .Err(.TooDeep) }
+    if at == values.len { fail .TooDeep }
     values[at] = match op {
         .Literal(value) => value
         .Neg => -values[at]
@@ -116,7 +108,6 @@ priv fn apply(op: Op, mut values: [i32], mut top: u64) -> Result<(), octet.Error
         .Multiply => values[at] * values[at + 1]
     }
     top = at + 1
-    .Ok(())
 }
 
 test "Prefix traversal evaluates Add(Literal(2), Multiply(Neg(Literal(3)), Literal(5)))" {
@@ -125,8 +116,9 @@ test "Prefix traversal evaluates Add(Literal(2), Multiply(Neg(Literal(3)), Liter
     let values = [0i32; 3]
     let top = 0u64
     let before = std.perf.heap_allocs()
-    let used = octet.choice.walk(program, mut stack, 4, { src => decode(src) },
-        { op => apply(op, mut values, mut top) })?
+    let used = octet.choice.walk(program, mut stack, 4, Op.decode, arity_of) { op =>
+        apply(op, mut values, mut top)?
+    }?
     assert used == 18 && program[used] == 0xa5
     assert top == 1 && values[0] == -13
     assert std.perf.heap_allocs() == before
@@ -134,22 +126,22 @@ test "Prefix traversal evaluates Add(Literal(2), Multiply(Neg(Literal(3)), Liter
 
 test "Prefix traversal rejects unknown opcodes and independently bounds stack and depth" {
     let stack = [octet.choice.Frame.new(Op.Add); 2]
-    assert (try octet.choice.walk(b"\x04\x99", mut stack, 3, { src => decode(src) }, { _ => .Ok(()) })) is .Err(.UnknownTag { tag: 0x99 })
+    assert (try octet.choice.walk(b"\x04\x99", mut stack, 3, Op.decode, arity_of) { _ => () }) is .Err(.UnknownTag { tag: 0x99 })
     let program = b"\x04\x04\x09\x01\x00\x00\x00"
-    assert (try octet.choice.walk(program, mut stack, 2, { src => decode(src) }, { _ => .Ok(()) })) is .Err(.TooDeep)
-    assert (try octet.choice.walk(program, mut stack[..1], 3, { src => decode(src) }, { _ => .Ok(()) })) is .Err(.TooDeep)
+    assert (try octet.choice.walk(program, mut stack, 2, Op.decode, arity_of) { _ => () }) is .Err(.TooDeep)
+    assert (try octet.choice.walk(program, mut stack[..1], 3, Op.decode, arity_of) { _ => () }) is .Err(.TooDeep)
 }
 
 test "Prefix traversal reports the offset of a truncated child in the whole input" {
     let stack = [octet.choice.Frame.new(Op.Add); 1]
-    let result = try octet.choice.walk(b"\x04\x09\x01", mut stack, 2, { src => decode(src) }, { _ => .Ok(()) })
+    let result = try octet.choice.walk(b"\x04\x09\x01", mut stack, 2, Op.decode, arity_of) { _ => () }
     assert result is .Err(.NeedMore { at: 3, missing: 3 })
 }
 
 test "Prefix traversal refuses a decoder that stalls or steps past the end" {
     let stack = [octet.choice.Frame.new(Op.Add); 1]
     for width in [0u64, 2u64] {
-        let result = try octet.choice.walk(b"\x09", mut stack, 1, { _ => .Ok((Op.Add, width, 0u64)) }, { _ => .Ok(()) })
+        let result = try octet.choice.walk(b"\x09", mut stack, 1, { _ => .Ok((Op.Add, width)) }, arity_of) { _ => () }
         assert result is .Err(.InvalidLength { at: 0 })
     }
 }

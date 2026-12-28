@@ -1,0 +1,17 @@
+namespace octet
+
+priv fn invalid(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn param(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None }
+}
+
+priv fn method(name: str, move params: Vec<std.meta.ParamSig>, result: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
+    .Fn { name: name.clone(), params: move params, return_type: result, needs: [], overflow: .Default, body }
+}
+
+priv fn slice(mut b: std.meta.Builder, base: std.meta.Expr, start: std.meta.Expr, end: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .ByteSlice { base, start, end })
+}

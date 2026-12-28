@@ -44,10 +44,6 @@ priv fn edges(mut b: std.meta.Builder, p: Plan, view: Option<std.meta.Expr>) -> 
     Edges { at, end }
 }
 
-priv fn slice(mut b: std.meta.Builder, base: std.meta.Expr, start: std.meta.Expr, end: std.meta.Expr) -> std.meta.Expr {
-    std.meta.push_expr(mut b, .ByteSlice { base, start, end })
-}
-
 priv fn fetch(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.meta.Expr, end: std.meta.Expr) -> std.meta.Expr {
     let .Number(kind) = f.shape else { return slice(mut b, raw, at, end) }
     if f.bits == 0 { return load_scalar(mut b, kind, f.big, raw, at) }

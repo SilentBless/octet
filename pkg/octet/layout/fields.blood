@@ -51,10 +51,6 @@ priv struct Field {
     shift: u64 = 0
 }
 
-priv fn invalid(field: str, reason: str) -> std.meta.Refused {
-    std.meta.Refused { field: field.clone(), reason: reason.clone() }
-}
-
 priv fn dynamic(f: Field) -> bool {
     f.shape is .Body | .Encoded(_)
 }

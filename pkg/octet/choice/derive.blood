@@ -26,38 +26,31 @@ priv fn choice_tag(mut b: std.meta.Builder, tag: u8) -> std.meta.Pat {
     std.meta.push_pat(mut b, .Lit { lit: .U8 { value: tag } })
 }
 
-priv fn choice_scalar(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Scalar fails { std.meta.Refused } {
-    let .Scalar { kind } = std.meta.ty_node(s, ty) else {
-        fail std.meta.Refused { field: "", reason: "expected a fixed-width numeric payload" }
+priv fn choice_pattern(mut b: std.meta.Builder, target: std.meta.Def, name: str, count: u64, bind: bool) -> std.meta.Pat {
+    let fields = Vec.with_capacity<std.meta.PatField>(count)
+    for i in 0..count {
+        let pat = if bind { std.meta.bind_pat(mut b, "field${i}") } else { std.meta.wild_pat(mut b) }
+        fields.push(std.meta.PatField { name: "${i}", pat })
     }
-    kind
+    std.meta.push_pat(mut b, .Variant { ty: target, variant: name.clone(), fields })
 }
 
-priv fn choice_pattern(mut b: std.meta.Builder, target: std.meta.Def, v: std.meta.Variant, bind: bool) -> std.meta.Pat {
-    let fields = Vec.with_capacity<std.meta.PatField>(v.fields.len())
-    for i in 0..v.fields.len() {
-        let pat = if bind { std.meta.bind_pat(mut b, std.meta.numbered("field", i)) } else { std.meta.wild_pat(mut b) }
-        fields.push(std.meta.PatField { name: v.fields[i].name.clone(), pat })
-    }
-    std.meta.push_pat(mut b, .Variant { ty: target, variant: v.name.clone(), fields })
-}
-
-priv fn choice_decode(mut b: std.meta.Builder, s: std.meta.Schema, config: ChoiceSchema,
-                      src: std.meta.Expr, tag: std.meta.Expr, frame: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn choice_decode(mut b: std.meta.Builder, target: std.meta.Def, config: ChoiceSchema,
+                      src: std.meta.Expr, tag: std.meta.Expr, frame: std.meta.Expr) -> std.meta.Expr {
     let arms = Vec.with_capacity<std.meta.MatchArm>(config.cases.len() + 1)
     let start = if config.framed { 2u64 } else { 1u64 }
     for c in config.cases {
         let required = std.meta.u64_lit(mut b, start + c.width)
-        let fields = Vec.with_capacity<std.meta.FieldInit>(c.variant.fields.len())
+        let args = Vec.with_capacity<std.meta.CallArg>(c.payload.len())
         let offset = start
-        for f in c.variant.fields {
-            let kind = choice_scalar(s, f.ty)?
+        for kind in c.payload {
             let at = std.meta.u64_lit(mut b, offset)
-            fields.push(std.meta.FieldInit { name: f.name.clone(), value: load_scalar(mut b, kind, !config.little, src, at) })
+            args.push(std.meta.read_arg(load_scalar(mut b, kind, config.big, src, at)))
             offset += scalar_width(kind)
         }
-        let value = if c.variant.positional { std.meta.positional_variant(mut b, s.target, c.variant.name, fields) }
-        else { std.meta.enum_unit(mut b, s.target, c.variant.name) }
+        let name = c.name
+        let value = if args.is_empty() { std.meta.enum_unit(mut b, target, name) }
+        else { quote { $target.$name(..$args) } }
         let bounds = quote { require($src, $required)? }
         let body = if config.framed {
             quote { frame_matches($frame, $required)?; $bounds; ($value, $required) }
@@ -70,13 +63,9 @@ priv fn choice_decode(mut b: std.meta.Builder, s: std.meta.Schema, config: Choic
         arms.push(std.meta.arm(mut b, pat, body))
     }
     if config.cases.len() == 256 { return std.meta.match_expr(mut b, tag, arms) }
-    let fallback = if config.unknown is .Some(v) {
-        let start_expr = std.meta.u64_lit(mut b, start)
-        let data = std.meta.push_expr(mut b, .ByteSlice { base: src, start: start_expr, end: frame })
-        let value = std.meta.positional_variant(mut b, s.target, v.name, [
-            std.meta.FieldInit { name: v.fields[0].name.clone(), value: tag },
-            std.meta.FieldInit { name: v.fields[1].name.clone(), value: data },
-        ])
+    let fallback = if config.unknown is .Some(name) {
+        let data = slice(mut b, src, std.meta.u64_lit(mut b, start), frame)
+        let value = quote { $target.$name($tag, $data) }
         quote { require($src, $frame)?; ($value, $frame) }
     } else {
         quote { fail octet.Error.UnknownTag { tag: std.u8.to_u64($tag) } }
@@ -86,30 +75,31 @@ priv fn choice_decode(mut b: std.meta.Builder, s: std.meta.Schema, config: Choic
     std.meta.match_expr(mut b, tag, arms)
 }
 
-priv fn choice_encode(mut b: std.meta.Builder, s: std.meta.Schema, config: ChoiceSchema,
-                      dst: std.meta.Expr, value: std.meta.Expr, size_only: bool) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn choice_encode(mut b: std.meta.Builder, target: std.meta.Def, config: ChoiceSchema,
+                      value: std.meta.Expr, output: Option<std.meta.Expr>) -> std.meta.Expr {
     let arms = Vec.with_capacity<std.meta.MatchArm>(config.cases.len() + 1)
     let start = if config.framed { 2u64 } else { 1u64 }
     for c in config.cases {
         let end = std.meta.u64_lit(mut b, start + c.width)
-        let pat = choice_pattern(mut b, s.target, c.variant, !size_only)
-        let body = if size_only { end } else { choice_write_case(mut b, s, config, c, dst, start, end)? }
+        let pat = choice_pattern(mut b, target, c.name, c.payload.len(), output is .Some(_))
+        let body = if output is .Some(dst) { choice_write_case(mut b, config, c, dst, start, end) } else { end }
         arms.push(std.meta.arm(mut b, pat, body))
     }
-    if config.unknown is .Some(v) {
-        let pat = choice_pattern(mut b, s.target, v, true)
-        let tag = std.meta.local(mut b, "field0")
+    if config.unknown is .Some(name) {
+        let pat = choice_pattern(mut b, target, name, 2, true)
         let data = std.meta.local(mut b, "field1")
-        let body = if size_only { quote { 2u64 + $data.len } }
-        else { choice_write_unknown(mut b, config, dst, tag, data) }
+        let body = if output is .Some(dst) {
+            let tag = std.meta.local(mut b, "field0")
+            choice_write_unknown(mut b, config, dst, tag, data)
+        } else { quote { 2u64 + $data.len } }
         arms.push(std.meta.arm(mut b, pat, body))
     }
     std.meta.match_expr(mut b, value, arms)
 }
 
-priv fn choice_write_case(mut b: std.meta.Builder, s: std.meta.Schema, config: ChoiceSchema,
-                          c: Case, dst: std.meta.Expr, start: u64, end: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
-    let stores = Vec.with_capacity<std.meta.Expr>(c.variant.fields.len() + 3)
+priv fn choice_write_case(mut b: std.meta.Builder, config: ChoiceSchema, c: Case, dst: std.meta.Expr,
+                          start: u64, end: std.meta.Expr) -> std.meta.Expr {
+    let stores = Vec.with_capacity<std.meta.Expr>(c.payload.len() + 3)
     let tag = choice_byte(mut b, c.tag)
     stores.push(quote { room($dst, $end)? })
     stores.push(quote { $dst[0u64] = $tag })
@@ -118,11 +108,11 @@ priv fn choice_write_case(mut b: std.meta.Builder, s: std.meta.Schema, config: C
         stores.push(quote { $dst[1u64] = $len })
     }
     let offset = start
-    for i in 0..c.variant.fields.len() {
-        let kind = choice_scalar(s, c.variant.fields[i].ty)?
+    for i in 0..c.payload.len() {
+        let kind = c.payload[i]
         let at = std.meta.u64_lit(mut b, offset)
-        let value = std.meta.local(mut b, std.meta.numbered("field", i))
-        stores.push(store_scalar(mut b, kind, !config.little, dst, at, value))
+        let value = std.meta.local(mut b, "field${i}")
+        stores.push(store_scalar(mut b, kind, config.big, dst, at, value))
         offset += scalar_width(kind)
     }
     std.meta.block_tail(mut b, stores, end)
@@ -145,7 +135,7 @@ priv fn choice_write_unknown(mut b: std.meta.Builder, config: ChoiceSchema, dst:
 @budget(max_steps: 3000000)
 pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let config = choice_schema(s)?
-    let name = std.meta.def_info(s, s.target).name
+    let name = config.name
     let b = std.meta.builder(s)
     let choice = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
     let byte = std.meta.push_ty(mut b, .Scalar { kind: .U8 })
@@ -158,8 +148,8 @@ pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let frame = std.meta.local(mut b, "frame")
     let consumed = std.meta.local(mut b, "consumed")
     let result = std.meta.local(mut b, "decoded")
-    let decode = choice_decode(mut b, s, config, src, tag, frame)?
-    let tail = std.meta.push_expr(mut b, .ByteSlice { base: src, start: consumed, end: quote { $src.len } })
+    let decode = choice_decode(mut b, s.target, config, src, tag, frame)
+    let tail = slice(mut b, src, consumed, quote { $src.len })
     let read = std.meta.tuple_bind(mut b, ["decoded", "consumed"], decode, quote { ($result, $tail) })
     let view = std.meta.tuple_bind(mut b, ["decoded", "consumed"], decode,
         quote { exact($src, $consumed)?; $result })
@@ -168,8 +158,8 @@ pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let view_tagged = std.meta.let_expr(mut b, "tag", byte, tag_byte, view)
     let read_body = choice_header(mut b, config.framed, src, size, read_tagged)
     let view_body = choice_header(mut b, config.framed, src, size, view_tagged)
-    let write_body = choice_encode(mut b, s, config, src, value, false)?
-    let size_body = choice_encode(mut b, s, config, src, src, true)?
+    let write_body = choice_encode(mut b, s.target, config, value, .Some(src))
+    let size_body = choice_encode(mut b, s.target, config, src, .None)
     std.meta.items(b, [
         method("${name}.read", [param("src", span, .Read)], pair, read_body),
         method("${name}.view", [param("src", span, .Read)], choice, view_body),

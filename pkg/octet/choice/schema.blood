@@ -10,31 +10,34 @@ pub struct ChoiceAttrs {
 }
 
 priv struct Case {
-    variant: std.meta.Variant
+    name: str
+    payload: Vec<std.meta.Scalar>
     tag: u8
     width: u64
 }
 
 priv struct ChoiceSchema {
-    little: bool
+    name: str
+    big: bool
     framed: bool
     cases: Vec<Case>
-    unknown: Option<std.meta.Variant>
+    unknown: Option<str>
 }
 
-priv fn width(s: std.meta.Schema, v: std.meta.Variant) -> u64 fails { std.meta.Refused } {
-    let total = 0u64
+priv fn choice_case(s: std.meta.Schema, v: std.meta.Variant, tag: u8, framed: bool) -> Case fails { std.meta.Refused } {
+    let payload = Vec.with_capacity<std.meta.Scalar>(v.fields.len())
+    let width = 0u64
     for f in v.fields {
         let .Scalar { kind } = std.meta.ty_node(s, f.ty) else {
-            fail std.meta.Refused { field: v.name.clone(), reason: "expected a fixed-width numeric payload" }
+            fail invalid(v.name, "expected a fixed-width numeric payload")
         }
         let bytes = scalar_width(kind)
-        if bytes == 0 {
-            fail std.meta.Refused { field: v.name.clone(), reason: "expected a fixed-width numeric payload" }
-        }
-        total += bytes
+        if bytes == 0 { fail invalid(v.name, "expected a fixed-width numeric payload") }
+        payload.push(kind)
+        width += bytes
     }
-    total
+    if framed && width > 255 { fail invalid(v.name, "payload exceeds the one-byte frame length") }
+    Case { name: v.name.clone(), payload, tag, width }
 }
 
 priv fn is_unknown(s: std.meta.Schema, v: std.meta.Variant) -> bool {
@@ -47,58 +50,42 @@ priv fn is_unknown(s: std.meta.Schema, v: std.meta.Variant) -> bool {
 priv fn choice_schema(s: std.meta.Schema) -> ChoiceSchema fails { std.meta.Refused } {
     let target = std.meta.def_info(s, s.target)
     let .Enum { variants, linear: false } = target.shape else {
-        fail std.meta.Refused { field: "", reason: "Choice requires a non-linear enum" }
+        fail invalid("", "Choice requires a non-linear enum")
     }
-    if target.type_args.len() != 0 {
-        fail std.meta.Refused { field: "", reason: "Choice requires a non-generic enum" }
-    }
+    if !target.type_args.is_empty() { fail invalid("", "Choice requires a non-generic enum") }
     let attrs = std.meta.def_attrs(s, s.target)
     let little = std.meta.attr_bool(attrs, "le")?
     let big = std.meta.attr_bool(attrs, "be")?
     let framed = std.meta.attr_bool(attrs, "framed")?
-    if little == big {
-        fail std.meta.Refused { field: "", reason: "select exactly one enum byte order: le or be" }
-    }
+    if little == big { fail invalid("", "select exactly one enum byte order: le or be") }
     if std.meta.attr_int(attrs, "tag", -1)? != -1 || std.meta.attr_bool(attrs, "unknown")? {
-        fail std.meta.Refused { field: "", reason: "tag and unknown belong on enum variants" }
+        fail invalid("", "tag and unknown belong on enum variants")
     }
-    let cases: Vec<Case> = []
-    let unknown: Option<std.meta.Variant> = .None
+    let cases = Vec.with_capacity<Case>(variants.len())
+    let unknown: Option<str> = .None
     let used = [false; 256]
     for v in variants {
-        if v.fields.len() > 0 && !v.positional {
-            fail std.meta.Refused { field: v.name.clone(), reason: "expected a unit variant or positional payload" }
+        if !v.fields.is_empty() && !v.positional {
+            fail invalid(v.name, "expected a unit variant or positional payload")
         }
         if std.meta.attr_bool(v.attrs, "le")? || std.meta.attr_bool(v.attrs, "be")? || std.meta.attr_bool(v.attrs, "framed")? {
-            fail std.meta.Refused { field: v.name.clone(), reason: "byte order and framing belong on the enum" }
+            fail invalid(v.name, "byte order and framing belong on the enum")
         }
-        let tag = std.meta.attr_int(v.attrs, "tag", -1)?
         if std.meta.attr_bool(v.attrs, "unknown")? {
             if !framed || std.meta.has_attr(v.attrs, "tag")? || unknown is .Some(_) || !is_unknown(s, v) {
-                fail std.meta.Refused { field: v.name.clone(), reason: "expected one untagged (u8, [u8]) fallback in a framed Choice" }
+                fail invalid(v.name, "expected one untagged (u8, [u8]) fallback in a framed Choice")
             }
-            unknown = .Some(v.clone())
-        } else {
-            if tag < 0 || tag > 255 {
-                fail std.meta.Refused { field: v.name.clone(), reason: "expected an explicit tag between 0 and 255" }
-            }
-            let index = tag.to_u64()
-            if used[index] {
-                fail std.meta.Refused { field: v.name.clone(), reason: "duplicate tag" }
-            }
-            used[index] = true
-            let bytes = width(s, v)?
-            if framed && bytes > 255 {
-                fail std.meta.Refused { field: v.name.clone(), reason: "payload exceeds the one-byte frame length" }
-            }
-            cases.push(Case { variant: v.clone(), tag: tag.to_u8(), width: bytes })
+            unknown = .Some(v.name.clone())
+            continue
         }
+        let tag = std.meta.attr_int(v.attrs, "tag", -1)?
+        if tag < 0 || tag > 255 { fail invalid(v.name, "expected an explicit tag between 0 and 255") }
+        let index = tag.to_u64()
+        if used[index] { fail invalid(v.name, "duplicate tag") }
+        used[index] = true
+        cases.push(choice_case(s, v, tag.to_u8(), framed)?)
     }
-    if cases.len() == 0 && !(unknown is .Some(_)) {
-        fail std.meta.Refused { field: "", reason: "Choice requires at least one variant" }
-    }
-    if cases.len() == 256 && unknown is .Some(v) {
-        fail std.meta.Refused { field: v.name.clone(), reason: "all tags are assigned to known variants" }
-    }
-    ChoiceSchema { little, framed, cases, unknown }
+    if cases.is_empty() && unknown is .None { fail invalid("", "Choice requires at least one variant") }
+    if cases.len() == 256 && unknown is .Some(name) { fail invalid(name, "all tags are assigned to known variants") }
+    ChoiceSchema { name: target.name.clone(), big, framed, cases, unknown }
 }

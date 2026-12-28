@@ -45,14 +45,6 @@ priv struct Types {
     view: std.meta.Ty
 }
 
-priv fn param(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
-    std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None }
-}
-
-priv fn method(name: str, move params: Vec<std.meta.ParamSig>, result: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
-    .Fn { name: name.clone(), params: move params, return_type: result, needs: [], overflow: .Default, body }
-}
-
 priv fn input_fields(p: Plan, skip: Option<u64>) -> Vec<std.meta.StructField> {
     let fields: Vec<std.meta.StructField> = []
     for i in 0..p.fields.len() {

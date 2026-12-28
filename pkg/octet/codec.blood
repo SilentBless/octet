@@ -1,0 +1,13 @@
+namespace octet
+
+/// A codec marker exposes its types through a private `binding` field.
+@derive(Copy)
+pub struct Binding<In, Out, E> {}
+
+/// Sizes count wire bytes, including prefixes and padding. `read` consumes one prefix.
+/// On success `write` must fill exactly the number of bytes reported by `size`.
+pub trait Codec<In, Out, E> {
+    fn size(value: In) -> Result<u64, E>
+    fn write(mut dst: [u8], value: In) -> Result<u64, E>
+    fn read(src: [u8]) -> Result<(Out, u64), E> from {src}
+}

@@ -1,0 +1,20 @@
+namespace octet
+
+pub struct ZigZag {
+    priv binding: octet.Binding<i64, i64, VarintError>,
+}
+
+impl Codec<i64, i64, VarintError> for ZigZag {
+    fn size(value: i64) -> Result<u64, VarintError> {
+        Uleb128.size(bind.zigzag(value))
+    }
+
+    fn write(mut dst: [u8], value: i64) -> Result<u64, VarintError> {
+        Uleb128.write(mut dst, bind.zigzag(value))
+    }
+
+    fn read(src: [u8]) -> Result<(i64, u64), VarintError> {
+        let (bits, consumed) = Uleb128.read(src)?
+        .Ok((bind.unzigzag(bits), consumed))
+    }
+}

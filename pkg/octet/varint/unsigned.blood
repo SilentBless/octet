@@ -1,0 +1,36 @@
+namespace octet
+
+@derive(Copy)
+pub enum VarintError {
+    Truncated,
+    Overflow,
+    NonCanonical,
+    NoSpace { required: u64 },
+}
+
+pub struct Uleb128 {
+    priv binding: octet.Binding<u64, u64, VarintError>,
+}
+
+impl Codec<u64, u64, VarintError> for Uleb128 {
+    fn size(value: u64) -> Result<u64, VarintError> {
+        .Ok(bind.varint_len(value))
+    }
+
+    fn write(mut dst: [u8], value: u64) -> Result<u64, VarintError> {
+        let required = bind.varint_len(value)
+        if dst.len() < required { return .Err(.NoSpace { required }) }
+        .Ok(bind.put_u64_varint(mut dst, 0, value))
+    }
+
+    fn read(src: [u8]) -> Result<(u64, u64), VarintError> {
+        match bind.read_uleb128(src, 0) {
+            .Truncated => .Err(.Truncated),
+            .Overflow => .Err(.Overflow),
+            .Ok { value, next } => {
+                if next > 1 && src[next - 1] == 0 { return .Err(.NonCanonical) }
+                .Ok((value, next))
+            },
+        }
+    }
+}

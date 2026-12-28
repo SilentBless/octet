@@ -1,0 +1,75 @@
+namespace wire.varint
+
+priv fn check_wire<T: Eq, C: octet.Codec<T, T, octet.VarintError>>(value: T, wire: [u8]) fails { octet.VarintError } {
+    let dst = [255u8; 11]
+    assert octet.Codec.size<C>(value)? == wire.len()
+    assert octet.Codec.write<C>(mut dst, value)? == wire.len()
+    assert std.slice.eq(dst[..wire.len()], wire)
+    assert dst[wire.len()] == 255
+    let (decoded, consumed) = octet.Codec.read<C>(dst)?
+    assert decoded == value && consumed == wire.len()
+}
+
+priv fn check_short<T, C: octet.Codec<T, T, octet.VarintError>>(value: T, required: u64) {
+    let dst = [0xadu8; 10]
+    let .Err(.NoSpace { required: actual }) = octet.Codec.write<C>(mut dst[..required - 1], value) else {
+        assert false
+        return
+    }
+    assert actual == required
+    assert std.slice.eq(dst, b"\xad\xad\xad\xad\xad\xad\xad\xad\xad\xad")
+}
+
+test "ULEB128 trait encodes unsigned boundaries and leaves trailing bytes" {
+    check_wire<u64, octet.Uleb128>(0, b"\x00")?
+    check_wire<u64, octet.Uleb128>(127, b"\x7f")?
+    check_wire<u64, octet.Uleb128>(128, b"\x80\x01")?
+    check_wire<u64, octet.Uleb128>(624485, b"\xe5\x8e\x26")?
+    check_wire<u64, octet.Uleb128>(std.u64.MAX, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01")?
+}
+
+test "SLEB128 trait encodes terminal sign transitions and signed extremes" {
+    check_wire<i64, octet.Sleb128>(63, b"\x3f")?
+    check_wire<i64, octet.Sleb128>(64, b"\xc0\x00")?
+    check_wire<i64, octet.Sleb128>(-64, b"\x40")?
+    check_wire<i64, octet.Sleb128>(-65, b"\xbf\x7f")?
+    check_wire<i64, octet.Sleb128>(-624485, b"\x9b\xf1\x59")?
+    check_wire<i64, octet.Sleb128>(std.i64.MAX, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00")?
+    check_wire<i64, octet.Sleb128>(std.i64.MIN, b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7f")?
+}
+
+test "ZigZag trait interleaves negative and positive values across the full range" {
+    check_wire<i64, octet.ZigZag>(0, b"\x00")?
+    check_wire<i64, octet.ZigZag>(-1, b"\x01")?
+    check_wire<i64, octet.ZigZag>(1, b"\x02")?
+    check_wire<i64, octet.ZigZag>(-65, b"\x81\x01")?
+    check_wire<i64, octet.ZigZag>(std.i64.MAX, b"\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01")?
+    check_wire<i64, octet.ZigZag>(std.i64.MIN, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01")?
+}
+
+test "varint writes reject short destinations without modifying any byte" {
+    check_short<u64, octet.Uleb128>(std.u64.MAX, 10)
+    check_short<i64, octet.Sleb128>(std.i64.MIN, 10)
+    check_short<i64, octet.ZigZag>(1, 1)
+}
+
+test "varint reads distinguish truncated, noncanonical and overflowing wire forms" {
+    let continued = b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"
+    for i in 0..10 {
+        assert octet.Uleb128.read(continued[..i]) is .Err(.Truncated)
+        assert octet.Sleb128.read(continued[..i]) is .Err(.Truncated)
+    }
+    assert octet.Uleb128.read(continued) is .Err(.Overflow)
+    assert octet.Sleb128.read(continued) is .Err(.Overflow)
+    assert octet.ZigZag.read(continued) is .Err(.Overflow)
+    let too_wide = b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02"
+    assert octet.Uleb128.read(too_wide) is .Err(.Overflow)
+    assert octet.Sleb128.read(too_wide) is .Err(.Overflow)
+    let invalid_sign = b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"
+    assert octet.Sleb128.read(invalid_sign) is .Err(.Overflow)
+    assert octet.Uleb128.read(b"\x80\x00") is .Err(.NonCanonical)
+    assert octet.ZigZag.read(b"\x81\x00") is .Err(.NonCanonical)
+    assert octet.Sleb128.read(b"\x80\x00") is .Err(.NonCanonical)
+    assert octet.Sleb128.read(b"\xff\x7f") is .Err(.NonCanonical)
+    assert octet.Sleb128.read(b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00") is .Err(.NonCanonical)
+}

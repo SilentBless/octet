@@ -1,0 +1,4 @@
+Workspace {
+    members: ["pkg/octet", "tests/wire"]
+    toolchain: "0.0.26"
+}

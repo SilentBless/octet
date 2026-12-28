@@ -28,6 +28,7 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
     let src = std.meta.param(mut b, 0)
     let steps: Vec<std.meta.Step> = []
     let suffix = p.fixed
+    let total: Option<std.meta.Expr> = .None
     for i in 0..p.fields.len() {
         let f = p.fields[i]
         let at = e.starts[i]
@@ -36,14 +37,26 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
         if f.controller is .Some(_) {
             let value = read_extent(mut b, p, i, src, e, suffix)?
             steps.push(.Let { name: "end${i}", ty: t.size, value })
+            if total is .Some(n) {
+                let tail = std.meta.u64_lit(mut b, suffix)
+                steps.push(.Do { expr: quote { within_frame($at, $end, $tail, $n)? } })
+            }
             if f.shape is .Encoded(a) {
                 steps.push(.Do { expr: quote { require($src, $end)? } })
                 decode_exact(mut b, mut steps, t, a, src, e, i)
             }
         } else if f.shape is .Encoded(a) {
-            decode(mut b, mut steps, t, a, src, at, i, suffix)
+            decode(mut b, mut steps, t, a, src, at, i, suffix, total)
         }
         let checks: Vec<std.meta.Expr> = []
+        if f.role is .Total {
+            let value = number(mut b, f, src, at)?
+            let limit = std.meta.u64_lit(mut b, f.limit)
+            let tail = std.meta.u64_lit(mut b, suffix)
+            checks.push(quote { fit($value, $limit)? })
+            checks.push(quote { within_frame($at, $end, $tail, $value)? })
+            total = .Some(value)
+        }
         if f.role is .Constant(value) {
             let expected = std.meta.u64_lit(mut b, value)
             let actual = number(mut b, f, src, at)?
@@ -76,8 +89,6 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
         let value = number(mut b, field, src, e.starts[i])?
         let pos = e.starts[i]
         let total = e.end
-        let limit = std.meta.u64_lit(mut b, field.limit)
-        steps.push(.Do { expr: quote { fit($value, $limit)? } })
         steps.push(.Do { expr: quote { verify($pos, $total, $value)? } })
     }
     steps

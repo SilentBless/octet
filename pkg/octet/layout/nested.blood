@@ -27,11 +27,16 @@ priv fn nested_adapter(s: std.meta.Schema, name: str, marker: std.meta.Ty, def: 
     Adapter { ops, input: fields[0].ty, output: fields[1].ty }
 }
 
+priv fn consumed(src: [u8], tail: [u8]) -> u64 fails { Error } {
+    if tail.len > src.len { fail .InvalidLength { at: 0 } }
+    src.len - tail.len
+}
+
 priv fn nested_read(mut b: std.meta.Builder, read: std.meta.Def, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
     let src = args[0].value
     let call = std.meta.fn_call(mut b, read, args)
     let child = std.meta.local(mut b, "child")
     let tail = std.meta.local(mut b, "tail")
-    let pair = quote { ($child, $src.len - $tail.len) }
+    let pair = quote { ($child, consumed($src, $tail)?) }
     std.meta.tuple_bind(mut b, ["child", "tail"], quote { $call? }, pair)
 }

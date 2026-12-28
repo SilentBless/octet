@@ -32,6 +32,11 @@ priv fn advance(at: u64, length: u64, suffix: u64) -> u64 fails { Error } {
 }
 
 @inline
+priv fn within_frame(at: u64, end: u64, suffix: u64, total: u64) fails { Error } {
+    if end + suffix > total { fail .InvalidLength { at } }
+}
+
+@inline
 priv fn body_end(at: u64, value: u64, limit: u64, unit: u64, bias: u64, suffix: u64) -> u64 fails { Error } {
     fit(value, limit)?
     if unit == 0 {
@@ -59,8 +64,8 @@ priv fn put(mut dst: [u8], at: u64, value: [u8]) {
 }
 
 @inline
-priv fn checked_extent(src: [u8], at: u64, count: u64, suffix: u64) -> u64 fails { Error } {
-    if count > src.len - at { fail .InvalidLength { at } }
+priv fn checked_extent(tail: [u8], at: u64, count: u64, suffix: u64) -> u64 fails { Error } {
+    if count > tail.len { fail .InvalidLength { at } }
     advance(at, count, suffix)?
 }
 

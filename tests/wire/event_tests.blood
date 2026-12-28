@@ -29,3 +29,36 @@ test "EventStream rejects the corrupt prelude before waiting for a one MiB body"
     let valid = b"\x00\x00\x00\x13\x00\x00\x00\x00\x42\x62\x32\x3b"
     assert (try Event.read(valid)) is .Err(.NeedMore { at: 12, missing: 7 })
 }
+
+test "EventStream refuses impossible lengths without waiting for another frame" {
+    let headers = b"\x00\x00\x00\x10\x00\x00\x03\xe8\x80\x3e\x71\x62"
+    assert (try Event.read(headers)) is .Err(.InvalidLength { at: 12 })
+    assert (try Event.read(b"\x00\x00\x00\x0a")) is .Err(.InvalidLength { at: 0 })
+    assert (try Event.read(b"\x01\x01\x00\x11")) is .Err(.TooLong { length: 16842769, limit: 16842768 })
+}
+
+@derive(octet.Layout, octet.Fill)
+service Record {
+    @octet.total_length(limit: 8) fn length() -> u8
+    fn sequence() -> octet.Uleb128
+    fn data() -> [u8]
+    @octet.constant(value: 0) fn terminator() -> u8
+}
+
+test "a codec cannot use the terminator or next record to complete a varint" {
+    let _ = Record.read(b"\x03\x80\x00\x04\x01x\x00") catch {
+        octet.VarintError.Truncated => return
+        _ => ?
+    }
+    assert false
+}
+
+test "in-place fill reserves the variable prefix and trailer under the total limit" {
+    let dst = [255u8; 12]
+    let n = Record.write_with(mut dst, sequence: 128) { mut data =>
+        std.slice.copy_bytes(mut data, b"abcdefgh")
+    }?
+    assert n == 8 && std.slice.eq(dst[..9], b"\x08\x80\x01abcd\x00\xff")
+    let (frame, tail) = Record.read(dst)?
+    assert frame.sequence() == 128 && std.slice.eq(frame.data(), b"abcd") && tail.len == 4
+}

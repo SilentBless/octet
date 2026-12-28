@@ -1,8 +1,10 @@
 namespace octet
 
-priv fn capacity(dst: [u8], at: u64, suffix: u64, limit: u64) -> u64 fails { Error } {
-    room(dst, at + suffix)?
-    let available = dst.len - suffix - at
+priv fn capacity(dst: [u8], at: u64, suffix: u64, limit: u64, total: u64) -> u64 fails { Error } {
+    let fixed = at + suffix
+    fit(fixed, total)?
+    room(dst, fixed)?
+    let available = (if dst.len < total { dst.len } else { total }) - fixed
     at + (if available < limit { available } else { limit })
 }
 
@@ -26,7 +28,10 @@ priv fn fill_body(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, p: Pla
     let tail = std.meta.u64_lit(mut b, suffix)
     let limit = std.meta.u64_lit(mut b, fill_limit(p, i))
     let stop = std.meta.local(mut b, "stop")
-    steps.push(.Let { name: "stop", ty: t.size, value: quote { capacity($dst, $at, $tail, $limit)? } })
+    let total = std.u64.MAX
+    for f in p.fields { if f.role is .Total { total = f.limit; break } }
+    let bound = std.meta.u64_lit(mut b, total)
+    steps.push(.Let { name: "stop", ty: t.size, value: quote { capacity($dst, $at, $tail, $limit, $bound)? } })
     let span = slice(mut b, dst, at, stop)
     let call = std.meta.push_expr(mut b, .CallClosure { closure: "fill", args: [std.meta.inout_arg(span)] })
     let value = quote { filled($at, $stop, $call?)? }

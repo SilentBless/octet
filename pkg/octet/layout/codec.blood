@@ -76,15 +76,18 @@ priv fn codec_call(mut b: std.meta.Builder, a: Adapter, op: str, args: Vec<std.m
 }
 
 priv fn decode(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
-               src: std.meta.Expr, at: std.meta.Expr, i: u64, suffix: u64) {
-    let tail = slice(mut b, src, at, quote { $src.len })
+               src: std.meta.Expr, at: std.meta.Expr, i: u64, suffix: u64, total: Option<std.meta.Expr>) {
+    let remaining = std.meta.u64_lit(mut b, suffix)
+    let stop = if total is .Some(n) {
+        quote { if $n - $remaining < $src.len { $n - $remaining } else { $src.len } }
+    } else { quote { $src.len } }
+    let tail = slice(mut b, src, at, stop)
     let call = codec_call(mut b, a, "read", [std.meta.read_arg(tail)])
     let pair = std.meta.push_ty(mut b, .Tuple { items: [a.output, t.size] })
     steps.push(.Let { name: "decoded${i}", ty: pair, value: call })
     let decoded = std.meta.local(mut b, "decoded${i}")
     let count = std.meta.field_expr(mut b, decoded, "1")
-    let remaining = std.meta.u64_lit(mut b, suffix)
-    let end = quote { checked_extent($src, $at, $count, $remaining)? }
+    let end = quote { checked_extent($tail, $at, $count, $remaining)? }
     steps.push(.Let { name: "end${i}", ty: t.size, value: end })
 }
 

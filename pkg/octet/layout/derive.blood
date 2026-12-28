@@ -1,7 +1,7 @@
 namespace octet
 
 /// Declare fields in wire order. `read` consumes one prefix, `view` requires an exact match.
-@deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put,
+@deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put, within_frame, consumed,
     std.Vec, grow, rollback, output,
     Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, std.Result, buffer_size,
     std.u8.to_u64, std.u16.to_u64, std.u32.to_u64,

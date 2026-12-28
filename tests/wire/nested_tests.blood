@@ -32,7 +32,8 @@ test "MTProto child cannot consume past the declared body or leave bytes in it" 
     let dst = [0u8; 41]
     let _ = std.slice.copy_bytes(mut dst, WIRE)
     dst[16] = 19
-    assert (try Plain.read(dst)) is .Err(.NeedMore { missing: 1, .. })
+    assert (try Plain.read(dst[..38])) is .Err(.NeedMore { at: 38, missing: 1 })
+    assert (try Plain.read(dst)) is .Err(.InvalidLength { at: 20 })
     dst[16] = 21
     assert (try Plain.read(dst)) is .Err(.Mismatch { expected: 21, actual: 20, .. })
     dst[16] = 20

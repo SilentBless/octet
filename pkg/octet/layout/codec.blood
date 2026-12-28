@@ -9,6 +9,7 @@ priv struct Adapter {
     input: std.meta.Ty
     output: std.meta.Ty
     varint: Varint = .None
+    reports_need_more: bool = true
 }
 
 @derive(Copy)
@@ -19,9 +20,8 @@ priv enum Operations {
 }
 
 // The deriver infers `fails` from named constructors, not from `Result` propagation.
-priv fn raise_error(mut b: std.meta.Builder, s: std.meta.Schema, name: str, ty: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } {
-    let .Named { def, .. } = std.meta.ty_node(s, ty) else { fail invalid(name, "expected an enum error") }
-    let .Enum { variants, .. } = std.meta.def_info(s, def).shape else { fail invalid(name, "expected an enum error") }
+priv fn raise_error(mut b: std.meta.Builder, name: str, def: std.meta.Def, shape: std.meta.DefShape) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Enum { variants, .. } = shape else { fail invalid(name, "expected an enum error") }
     let arms = Vec.with_capacity<std.meta.MatchArm>(variants.len())
     for v in variants {
         let pat = std.meta.variant_bind_pat(mut b, def, v.name, "detail_", v.fields)
@@ -54,13 +54,16 @@ priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.O
         if info.path != "octet.Binding" && info.generic_path != "octet.Binding" { break }
         if args.len() != 3 { break }
         let contract = std.meta.declared_use(s, "octet.Codec")?
-        let raise = raise_error(mut b, s, name, args[2])?
+        let .Named { def: error, .. } = std.meta.ty_node(s, args[2]) else { fail invalid(name, "expected an enum error") }
+        let cause = std.meta.def_info(s, error)
+        let raise = raise_error(mut b, name, error, cause.shape)?
         let varint = match codec.path {
             "octet.Uleb128" => Varint.Unsigned
             "octet.Sleb128" | "octet.ZigZag" => Varint.Signed
             _ => Varint.None
         }
-        return Adapter { input: args[0], output: args[1], varint, ops: .Trait { marker, raise, contract } }
+        return Adapter { input: args[0], output: args[1], varint, ops: .Trait { marker, raise, contract },
+                         reports_need_more: cause.path == "octet.Error" }
     }
     fail invalid(name, "expected binding: octet.Binding<In, Out, E>")
 }
@@ -93,8 +96,18 @@ priv fn codec_call(mut b: std.meta.Builder, a: Adapter, op: str, args: Vec<std.m
 }
 
 priv fn decode_value(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
-                     span: std.meta.Expr, i: u64) -> std.meta.Expr {
+                     span: std.meta.Expr, i: u64, at: std.meta.Expr, full: Option<std.meta.Expr>) -> std.meta.Expr {
     let call = codec_call(mut b, a, "read", [std.meta.read_arg(span)])
+    // More input cannot extend a child past its declared boundary.
+    if full is .Some(done) && a.reports_need_more {
+        call = quote { try { $call } catch {
+            Error.NeedMore { at: pos, missing } => {
+                if $done { fail Error.InvalidLength { at: $at } }
+                fail Error.NeedMore { at: pos, missing }
+            }
+            _ => ?
+        } }
+    }
     let pair = std.meta.push_ty(mut b, .Tuple { items: [a.output, t.size] })
     steps.push(.Let { name: "decoded${i}", ty: pair, value: call })
     let decoded = std.meta.local(mut b, "decoded${i}")
@@ -104,11 +117,13 @@ priv fn decode_value(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: 
 priv fn decode(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
                src: std.meta.Expr, at: std.meta.Expr, i: u64, suffix: u64, total: Option<std.meta.Expr>) {
     let remaining = std.meta.u64_lit(mut b, suffix)
+    let full: Option<std.meta.Expr> = .None
     let stop = if total is .Some(n) {
+        full = .Some(quote { $n - $remaining <= $src.len })
         quote { if $n - $remaining < $src.len { $n - $remaining } else { $src.len } }
     } else { quote { $src.len } }
     let tail = slice(mut b, src, at, stop)
-    let count = decode_value(mut b, mut steps, t, a, tail, i)
+    let count = decode_value(mut b, mut steps, t, a, tail, i, at, full)
     let end = quote { checked_extent($tail, $at, $count, $remaining)? }
     steps.push(.Let { name: "end${i}", ty: t.size, value: end })
 }
@@ -125,6 +140,6 @@ priv fn decode_exact(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: 
     let at = e.at[i]
     let end = e.at[i + 1]
     let span = slice(mut b, src, at, end)
-    let count = decode_value(mut b, mut steps, t, a, span, i)
+    let count = decode_value(mut b, mut steps, t, a, span, i, at, .Some(quote { true }))
     steps.push(.Do { expr: quote { verify($at, $end - $at, $count)? } })
 }

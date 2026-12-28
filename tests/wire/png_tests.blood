@@ -76,8 +76,8 @@ test "PNG validates input before writing any bytes" {
     assert false
 }
 
-test "PNG rejects a forbidden length before waiting for the payload" {
-    let _ = Chunk.read(b"\x80\x00\x00\x00IDAT") catch { octet.Error.TooLong { .. } => return, _ => ? }
+test "PNG rejects a forbidden length before waiting for the chunk type" {
+    let _ = Chunk.read(b"\x80\x00\x00\x00") catch { octet.Error.TooLong { .. } => return, _ => ? }
     assert false
 }
 

@@ -6,6 +6,12 @@ priv fn number(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.me
     widen(mut b, kind, value)
 }
 
+priv fn length_input(mut b: std.meta.Builder, f: Field, i: u64, e: Edges) -> std.meta.Expr fails { std.meta.Refused } {
+    if f.shape is .Encoded(_) { return decoded_value(mut b, i) }
+    let src = std.meta.param(mut b, 0)
+    number(mut b, f, src, e.at[i])?
+}
+
 priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, controller: u64, e: Edges,
                     suffix: u64, total: Option<std.meta.Expr>) -> std.meta.Expr fails { std.meta.Refused } {
     let tail = std.meta.u64_lit(mut b, suffix)
@@ -16,15 +22,12 @@ priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, controller: u64, e
         return quote { $n - $tail }
     }
     let .Length { unit, bias, .. } = f.role else { fail invalid(f.name, "missing length") }
-    let src = std.meta.param(mut b, 0)
-    let value = if f.shape is .Encoded(_) {
-        decoded_value(mut b, controller)
-    } else { number(mut b, f, src, e.at[controller])? }
+    let value = if f.limit < max_value(f) { std.meta.local(mut b, "length${controller}") }
+        else { length_input(mut b, f, controller, e)? }
     let base = std.meta.u64_lit(mut b, bias)
     let scale = std.meta.u64_lit(mut b, unit)
-    let limit = std.meta.u64_lit(mut b, f.limit)
     let start = e.at[i]
-    quote { body_end($start, $value, $limit, $scale, $base, $tail)? }
+    quote { body_end($start, $value, $scale, $base, $tail)? }
 }
 
 priv fn validator(mut b: std.meta.Builder, callback: std.meta.Def, value: std.meta.Expr) -> std.meta.Expr {
@@ -71,6 +74,13 @@ priv fn read_steps(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges) -> Vec<
             decode(mut b, mut steps, t, a, src, at, i, suffix, total)
         }
         let checks: Vec<std.meta.Step> = []
+        if f.role is .Length { .. } && f.limit < max_value(f) {
+            let wire = length_input(mut b, f, i, e)?
+            let value = std.meta.local(mut b, "length${i}")
+            let limit = std.meta.u64_lit(mut b, f.limit)
+            checks.push(.Let { name: "length${i}", ty: t.size, value: wire })
+            checks.push(.Do { expr: quote { fit($value, $limit)? } })
+        }
         if f.role is .Total {
             let wire = number(mut b, f, src, at)?
             let value = std.meta.local(mut b, "total")

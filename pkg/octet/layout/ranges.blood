@@ -1,7 +1,12 @@
 namespace octet
 
+/// Pass the selected fields to `using` or fallible `try_using` in wire order, merging adjacent ranges.
 pub trait over {}
+
+/// Include all but the named fields. Exclude `self` to avoid a dependency cycle.
 pub trait except {}
+
+/// Cover all bytes before this field, including any earlier checksums.
 pub trait before_self {}
 
 @derive(Copy)

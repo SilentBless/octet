@@ -1,6 +1,9 @@
 namespace octet
 
 /// Declare fields in wire order. `read` consumes one prefix, `view` requires an exact match.
+/// Both return borrowed views. Only construct views through the generated functions.
+/// `write` returns a view and decodes codec outputs. `encode` returns the byte count instead.
+/// A failed codec or checksum can leave partial output. `append` restores the vector length on error.
 @deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put, within_frame, consumed,
     std.Vec, grow, rollback, output,
     Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, std.Result, buffer_size,
@@ -21,7 +24,8 @@ namespace octet
               "fn {T}.view", "fn {T}.read", "fn {T}.write"])
 pub trait Layout {}
 
-/// Fill the last variable byte slice in place. A failed callback may change its scratch space.
+/// `write_with` gives the callback the last variable byte slice, excluding the fixed suffix.
+/// Return the number of bytes filled. On error the scratch space may have changed.
 @deriver(derive_fill, uses: [verify, fit, advance, units, put, capacity, filled,
     Chunks.borrow, insert_bits, Codec, std.Result,
     std.u8.to_u64, std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,

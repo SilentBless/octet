@@ -1,5 +1,6 @@
 namespace octet
 
+/// Pack consecutive `u8` fields from the high bit down. Each group must fill one byte.
 pub trait bits {}
 
 priv fn extract_bits(raw: [u8], at: u64, shift: u64, mask: u64) -> u8 {

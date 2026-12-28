@@ -1,5 +1,7 @@
 namespace octet
 
+/// Offsets are relative to the layout that detected the error, including for nested layouts.
+/// `NeedMore.missing` counts bytes to the next required boundary, not necessarily the frame end.
 @derive(Copy)
 pub enum Error {
     NeedMore { at: u64, missing: u64 }

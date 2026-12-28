@@ -2,10 +2,19 @@ namespace octet
 
 pub trait be {}
 pub trait le {}
+
+/// Count wire bytes of a later field, including any codec prefix or padding.
 pub trait length_of {}
+
+/// Store `bias + bytes / unit` and reject partial units. `limit` bounds the stored value.
 pub trait count_of {}
+
+/// Count the whole frame. The last variable slice can take the remainder before a fixed suffix.
 pub trait total_length {}
+
 pub trait constant {}
+
+/// Run a fallible check on an input field when reading and before storing its value.
 pub trait validate {}
 
 @derive(Copy)

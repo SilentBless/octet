@@ -35,8 +35,15 @@ priv fn raise_error(mut b: std.meta.Builder, s: std.meta.Schema, name: str, ty: 
     std.meta.match_expr(mut b, std.meta.local(mut b, "error"), arms)
 }
 
-priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, name: str, marker: std.meta.Ty, def: std.meta.Def) -> Adapter fails { std.meta.Refused } {
+priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64,
+                def: std.meta.Def) -> Adapter fails { std.meta.Refused } {
+    let name = ops[i].sig.name
+    let marker = ops[i].sig.return_type
     let codec = std.meta.def_info(s, def)
+    if codec.shape is .Enum { .. } || layout_spec(codec.shape) {
+        return nested_adapter(s, ops, i, def, codec.shape)?
+    }
+    if nested_args(s, ops[i].attrs) is .Some(_) { fail invalid(name, "expected a layout Spec or choice") }
     let .Struct { fields, .. } = codec.shape else { fail invalid(name, "expected a codec marker") }
     for field in fields {
         if field.name != "binding" { continue }

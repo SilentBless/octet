@@ -1,6 +1,7 @@
 namespace octet
 
 /// Bind a child layout's `size`, `read` and `encode`, or a choice's `size`, `read` and `write`.
+/// One binding applies to unannotated fields of the same type in this layout.
 pub trait nested {}
 
 priv fn nested_args(s: std.meta.Schema, attrs: Vec<std.meta.Attr>) -> Option<Vec<std.meta.AttrArg>> {
@@ -10,21 +11,44 @@ priv fn nested_args(s: std.meta.Schema, attrs: Vec<std.meta.Attr>) -> Option<Vec
     .None
 }
 
-priv fn nested_adapter(s: std.meta.Schema, name: str, marker: std.meta.Ty, def: std.meta.Def,
-                       args: Vec<std.meta.AttrArg>) -> Adapter fails { std.meta.Refused } {
+priv fn layout_spec(shape: std.meta.DefShape) -> bool {
+    let .Struct { fields, .. } = shape else { return false }
+    fields.len() == 2 && fields[0].name == "input" && fields[1].name == "output"
+}
+
+priv fn binding_args(s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64, def: std.meta.Def,
+                     choice: bool) -> Vec<std.meta.AttrArg> fails { std.meta.Refused } {
+    if nested_args(s, ops[i].attrs) is .Some(args) { return move args }
+    let name = ops[i].sig.name
+    let .Named { args: params, .. } = std.meta.ty_node(s, ops[i].sig.return_type) else { fail invalid(name, "expected a named child") }
+    if !params.is_empty() { fail invalid(name, "specify @octet.nested for a generic child") }
+    let found: Option<Vec<std.meta.AttrArg>> = .None
+    for op in ops {
+        let .Named { def: other, args: params, .. } = std.meta.ty_node(s, op.sig.return_type) else { continue }
+        if other.id != def.id || !params.is_empty() { continue }
+        let .Some(args) = nested_args(s, op.attrs) else { continue }
+        if found is .Some(_) { fail invalid(name, "multiple bindings for this type; specify @octet.nested on this field") }
+        found = .Some(move args)
+    }
+    if found is .Some(args) { return move args }
+    let writer = if choice { "write" } else { "encode" }
+    fail invalid(name, "missing @octet.nested(read: Child.read, write: Child.${writer}, size: Child.size)")
+}
+
+priv fn nested_adapter(s: std.meta.Schema, fields: Vec<std.meta.OpSig>, i: u64, def: std.meta.Def,
+                       shape: std.meta.DefShape) -> Adapter fails { std.meta.Refused } {
+    let name = fields[i].sig.name
+    let marker = fields[i].sig.return_type
+    let choice = shape is .Enum { .. }
+    let args = binding_args(s, fields, i, def, choice)?
     let .Some(size) = std.meta.attr_fn(args, "size")? else { fail invalid(name, "missing child size") }
     let .Some(read) = std.meta.attr_fn(args, "read")? else { fail invalid(name, "missing child reader") }
     let .Some(write) = std.meta.attr_fn(args, "write")? else { fail invalid(name, "missing child writer") }
     if args.len() != 3 { fail invalid(name, "expected size, read and write") }
-    let info = std.meta.def_info(s, def)
-    let choice = info.shape is .Enum { .. }
     let ops = Operations.Nested { size, read, write, choice }
     if choice { return Adapter { ops, input: marker, output: marker } }
-    let .Struct { fields, .. } = info.shape else { fail invalid(name, "expected a layout Spec or choice") }
-    if fields.len() != 2 || fields[0].name != "input" || fields[1].name != "output" {
-        fail invalid(name, "expected a layout Spec")
-    }
-    Adapter { ops, input: fields[0].ty, output: fields[1].ty }
+    let .Struct { fields: members, .. } = shape else { fail invalid(name, "expected a layout Spec") }
+    Adapter { ops, input: members[0].ty, output: members[1].ty }
 }
 
 priv fn consumed(src: [u8], tail: [u8]) -> u64 fails { Error } {

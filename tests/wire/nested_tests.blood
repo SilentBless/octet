@@ -73,3 +73,19 @@ test "VM step tracks boundaries across fixed layouts, choices and varints" {
     assert step.location().column() == 7 && step.instruction() is .Push(-2)
     assert step.sequence() == 128 && tail.len == 1
 }
+
+@derive(octet.Layout)
+service Span {
+    fn start() -> Location.Spec
+    @octet.nested(read: Location.read, write: Location.encode, size: Location.size)
+    fn end() -> Location.Spec
+}
+
+test "a shared nested binding keeps each source location independent" {
+    let dst = [255u8; 9]
+    let span = Span.write(mut dst, start: .{ line: 42, column: 7 }, end: .{ line: 43, column: 1 })?
+    assert std.slice.eq(span.bytes(), b"\x2a\x00\x07\x00\x2b\x00\x01\x00")
+    let (decoded, tail) = Span.read(dst)?
+    assert decoded.start().column() == 7 && decoded.end().line() == 43
+    assert std.slice.eq(tail, b"\xff")
+}

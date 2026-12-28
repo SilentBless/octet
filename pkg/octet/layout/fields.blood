@@ -183,11 +183,7 @@ priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.
             if !(std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }) { fail invalid(f.name, "expected a byte slice") }
         }
         .Named { def, .. } => {
-            let a = if nested_args(s, op.attrs) is .Some(args) {
-                nested_adapter(s, sig.name, sig.return_type, def, args)?
-            } else {
-                adapter(mut b, s, sig.name, sig.return_type, def)?
-            }
+            let a = adapter(mut b, s, ops, i, def)?
             f.shape = .Encoded(a)
             f.ty = a.output
         }

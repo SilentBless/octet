@@ -4,7 +4,7 @@ pub trait be {}
 pub trait le {}
 
 /// Count wire bytes of a later field, including any codec prefix or padding.
-/// Use an unsigned scalar or `octet.Uleb128` for the length.
+/// Use an unsigned scalar or `octet.Uleb128`. `limit` bounds the byte count on read and write.
 pub trait length_of {}
 
 /// Store `bias + bytes / unit` and reject partial units. `limit` bounds the stored value.
@@ -13,6 +13,7 @@ pub trait count_of {}
 /// Count the whole frame. The last variable slice can take the remainder before a fixed suffix.
 pub trait total_length {}
 
+/// Write `value` and reject any other value on read. The field must be unsigned.
 pub trait constant {}
 
 /// Use `fn check(value: T) fails { E }`. Reject with `fail`, not a boolean return value.

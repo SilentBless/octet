@@ -4,8 +4,10 @@ namespace octet
 @derive(Copy)
 pub struct Binding<In, Out, E> {}
 
-/// Sizes count wire bytes, including prefixes and padding. `read` consumes one prefix.
-/// On success `write` must fill exactly the number of bytes reported by `size`.
+/// Declare `priv binding: octet.Binding<In, Out, E>` on the marker. `E` must be an enum.
+/// A layout accepts `In` when writing and returns `Out` from the getter. It propagates `E`.
+/// `read` returns the value and bytes consumed, including prefixes and padding. It may borrow `src`.
+/// `size` must predict the exact number of bytes `write` fills. Both must agree with `read`.
 pub trait Codec<In, Out, E> {
     fn size(value: In) -> Result<u64, E>
     fn write(mut dst: [u8], value: In) -> Result<u64, E>

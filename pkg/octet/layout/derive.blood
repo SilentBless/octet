@@ -1,11 +1,20 @@
 namespace octet
 
-/// Declare fields in wire order. `read` consumes one prefix, `view` requires an exact match.
-/// Both return borrowed views. Only construct views through the generated functions.
-/// `write` returns a view and decodes codec outputs. `encode` returns the byte count instead.
-/// A failed codec or checksum can leave partial output. `append` restores the vector length on error.
-/// Use `Embedded` instead for a child layout that only fails with `octet.Error`.
-/// For other child layouts, bind `read`, `encode` and `size` with `@octet.nested`.
+/// Declare zero-argument getters on a service in wire order. Set `@octet.be` or `@octet.le`
+/// on the service or on individual multi-byte scalars. Use `[u8; N]` for fixed bytes.
+/// For `[u8]`, declare a preceding `length_of`, `count_of` or `total_length` field.
+///
+/// `read(src)` returns `(View, remaining)`. `view(src)` rejects trailing bytes.
+/// Both borrow the input. Call `bytes()` for the complete frame. Do not construct views by hand.
+///
+/// Pass named inputs or a `Fields` value. Omit constants, lengths and computed fields.
+/// `size` measures without running validators. `write(mut dst, fields)` returns a borrowed view.
+/// `encode` returns the byte count without decoding the output. Either can leave partial bytes on error.
+/// `append` returns the number of bytes added to a vector and restores its length on error.
+///
+/// For a child `View`, derive `Embedded` on the child if it fails only with `octet.Error`.
+/// Otherwise bind its methods with `@octet.nested`. Use `Choice` enums directly.
+/// Inspect generated types and errors with `blood show --expanded <qualified service name>`.
 @deriver(derive_layout, uses: [std.Vec, Codec, Input, Reader, Writer],
     outputs: ["struct {T}.Fields", "struct {T}.View", "fn {T}.View.{op}", "fn {T}.View.bytes",
               "fn {T}.size", "fn {T}.encode", "fn {T}.append",
@@ -21,8 +30,10 @@ pub trait Layout {}
               "impl Reader for {T}.View", "impl Writer for {T}.Fields"])
 pub trait Embedded {}
 
-/// `write_with` gives the callback the last variable byte slice, excluding the fixed suffix.
-/// Return the number of bytes filled. On error the scratch space may have changed.
+/// Derive alongside `Layout` or `Embedded` to fill the final variable byte slice in place.
+/// The prefix must have fixed width. The callback receives the available space minus the fixed suffix.
+/// Return the number of bytes filled. `write_with` returns the total frame size.
+/// The callback can change any byte in the offered slice, even beyond the returned count or on failure.
 @deriver(derive_fill, uses: [Codec, Input, Reader, Writer],
     outputs: ["struct {T}.Header", "fn {T}.write_with"])
 pub trait Fill {}

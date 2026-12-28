@@ -25,24 +25,40 @@ pub fn crc32(chunks: Chunks) -> u32 {
     chunks.fold(0u32, std.hash.crc32_from)
 }
 
-priv fn sum_words(sum: u32, part: [u8], odd: bool) -> (u32, bool) {
+// One's-complement addition wraps the carry back into the low bit.
+priv fn add_word(sum: u64, word: u64) -> u64 {
+    let (low, carry) = std.u64.carrying_add(sum, word, false)
+    let (result, _) = std.u64.carrying_add(low, 0, carry)
+    result
+}
+
+priv fn sum_words(sum: u64, part: [u8], odd: bool) -> (u64, bool) {
     let acc = sum
-    let i = 0u64
+    let rest = part
     if odd {
-        acc += part[0].to_u32()
-        i = 1
+        acc = add_word(acc, rest[0].to_u64())
+        rest = rest[1..]
     }
-    while part.len - i >= 2 {
-        acc += (part[i].to_u32() << 8) | part[i + 1].to_u32()
-        acc = (acc & 0xFFFF) + (acc >> 16)
-        i += 2
+    while rest.len >= 8 {
+        acc = add_word(acc, std.bytes.load_u64_be(rest, 0))
+        rest = rest[8..]
     }
-    let trailing = i < part.len
-    if trailing { acc += part[i].to_u32() << 8 }
-    ((acc & 0xFFFF) + (acc >> 16), trailing)
+    if rest.len >= 4 {
+        acc = add_word(acc, std.bytes.load_u32_be(rest, 0).to_u64())
+        rest = rest[4..]
+    }
+    if rest.len >= 2 {
+        acc = add_word(acc, std.bytes.load_u16_be(rest, 0).to_u64())
+        rest = rest[2..]
+    }
+    if rest.len != 0 { acc = add_word(acc, rest[0].to_u64() << 8) }
+    (acc, rest.len != 0)
 }
 
 pub fn internet_checksum(chunks: Chunks) -> u16 {
-    let (sum, _) = chunks.fold((0u32, false)) { state, part => sum_words(state.0, part, state.1) }
-    sum.to_u16() ^ 0xFFFFu16
+    let (sum, _) = chunks.fold((0u64, false)) { state, part => sum_words(state.0, part, state.1) }
+    // Adding the swapped halves puts their folded sum in both halves.
+    let pairs = add_word(sum, sum.rotate_left(32))
+    let words = add_word(pairs, pairs.rotate_left(16))
+    (words >> 48).to_u16() ^ 0xFFFFu16
 }

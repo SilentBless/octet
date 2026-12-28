@@ -30,6 +30,14 @@ test "RFC 1071 checksum preserves byte parity across empty and odd ranges" {
     }
 }
 
+test "Internet checksum carries across full words and a final odd byte" {
+    let bytes = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x01\x02"
+    for split in 0..bytes.len() + 1 {
+        let parts: [[u8]; 2] = [bytes[..split], bytes[split..]]
+        assert octet.internet_checksum(octet.Chunks.borrow(parts)) == 0xFDFEu16
+    }
+}
+
 test "chunk visitor can capture state and skips empty ranges" {
     let bytes = b"IHDR"
     let parts: [[u8]; 3] = [bytes[..1], bytes[1..1], bytes[1..]]

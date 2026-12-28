@@ -28,8 +28,7 @@ priv fn fill_body(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, p: Pla
     let tail = std.meta.u64_lit(mut b, suffix)
     let limit = std.meta.u64_lit(mut b, fill_limit(p, i))
     let stop = std.meta.local(mut b, "stop")
-    let total = std.u64.MAX
-    for f in p.fields { if f.role is .Total { total = f.limit; break } }
+    let total = if p.total is .Some(index) { p.fields[index].limit } else { std.u64.MAX }
     let bound = std.meta.u64_lit(mut b, total)
     steps.push(.Let { name: "stop", ty: t.size, value: quote { capacity($dst, $at, $tail, $limit, $bound)? } })
     let span = slice(mut b, dst, at, stop)

@@ -6,17 +6,23 @@ priv fn number(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.me
     widen(mut b, kind, value)
 }
 
-priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, raw: std.meta.Expr, e: Edges, suffix: u64) -> std.meta.Expr fails { std.meta.Refused } {
-    let .Some(controller) = p.fields[i].controller else { fail invalid(p.fields[i].name, "missing length") }
-    let f = p.fields[controller]
-    let value = number(mut b, f, raw, e.starts[controller])?
-    let (scale, bias) = if f.role is .Length { unit, bias, .. } { (unit, bias) } else { (0u64, 0u64) }
-    let base = std.meta.u64_lit(mut b, bias)
-    let unit = std.meta.u64_lit(mut b, scale)
-    let limit = std.meta.u64_lit(mut b, f.limit)
+priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, controller: u64, e: Edges,
+                    suffix: u64, total: Option<std.meta.Expr>) -> std.meta.Expr fails { std.meta.Refused } {
     let tail = std.meta.u64_lit(mut b, suffix)
+    let f = p.fields[controller]
+    // The total and every preceding dynamic field already reserve the fixed suffix.
+    if f.role is .Total {
+        let .Some(n) = total else { fail invalid(f.name, "missing total length") }
+        return quote { $n - $tail }
+    }
+    let .Length { unit, bias, .. } = f.role else { fail invalid(f.name, "missing length") }
+    let src = std.meta.param(mut b, 0)
+    let value = number(mut b, f, src, e.starts[controller])?
+    let base = std.meta.u64_lit(mut b, bias)
+    let scale = std.meta.u64_lit(mut b, unit)
+    let limit = std.meta.u64_lit(mut b, f.limit)
     let start = e.starts[i]
-    quote { body_end($start, $value, $limit, $unit, $base, $tail)? }
+    quote { body_end($start, $value, $limit, $scale, $base, $tail)? }
 }
 
 priv fn validator(mut b: std.meta.Builder, callback: std.meta.Def, value: std.meta.Expr) -> std.meta.Expr {
@@ -24,20 +30,34 @@ priv fn validator(mut b: std.meta.Builder, callback: std.meta.Def, value: std.me
     quote { $call? }
 }
 
+priv fn check_patch(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, e: Edges,
+                    patch: Calculation, src: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let field = p.fields[patch.index]
+    let .Number(kind) = field.shape else { fail invalid(field.name, "non-numeric checksum") }
+    let pos = e.starts[patch.index]
+    let sum = calculate(mut b, s, patch, src, e.starts, e.ends)?
+    let expected = widen(mut b, kind, sum)
+    let actual = number(mut b, field, src, pos)?
+    quote { verify($pos, $expected, $actual)? }
+}
+
 priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Types, e: Edges) -> Vec<std.meta.Step> fails { std.meta.Refused } {
     let src = std.meta.param(mut b, 0)
     let steps: Vec<std.meta.Step> = []
     let suffix = p.fixed
     let total: Option<std.meta.Expr> = .None
+    let implicit_end = false
     for i in 0..p.fields.len() {
         let f = p.fields[i]
         let at = e.starts[i]
         let end = e.ends[i]
         suffix -= f.width
-        if f.controller is .Some(_) {
-            let value = read_extent(mut b, p, i, src, e, suffix)?
+        if f.controller is .Some(controller) {
+            let value = read_extent(mut b, p, i, controller, e, suffix, total)?
             steps.push(.Let { name: "end${i}", ty: t.size, value })
-            if total is .Some(n) {
+            if p.fields[controller].role is .Total {
+                implicit_end = true
+            } else if total is .Some(n) {
                 let tail = std.meta.u64_lit(mut b, suffix)
                 steps.push(.Do { expr: quote { within_frame($at, $end, $tail, $n)? } })
             }
@@ -48,48 +68,41 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
         } else if f.shape is .Encoded(a) {
             decode(mut b, mut steps, t, a, src, at, i, suffix, total)
         }
-        let checks: Vec<std.meta.Expr> = []
+        let checks: Vec<std.meta.Step> = []
         if f.role is .Total {
-            let value = number(mut b, f, src, at)?
+            let wire = number(mut b, f, src, at)?
+            let value = std.meta.local(mut b, "total")
             let limit = std.meta.u64_lit(mut b, f.limit)
             let tail = std.meta.u64_lit(mut b, suffix)
-            checks.push(quote { fit($value, $limit)? })
-            checks.push(quote { within_frame($at, $end, $tail, $value)? })
+            checks.push(.Let { name: "total", ty: t.size, value: wire })
+            checks.push(.Do { expr: quote { fit($value, $limit)? } })
+            checks.push(.Do { expr: quote { within_frame($at, $end, $tail, $value)? } })
             total = .Some(value)
         }
         if f.role is .Constant(value) {
             let expected = std.meta.u64_lit(mut b, value)
             let actual = number(mut b, f, src, at)?
-            checks.push(quote { verify($at, $expected, $actual)? })
+            checks.push(.Do { expr: quote { verify($at, $expected, $actual)? } })
         }
         if f.validator is .Some(cb) {
             let value = fetch(mut b, f, src, at, end)
-            checks.push(validator(mut b, cb, value))
+            checks.push(.Do { expr: validator(mut b, cb, value) })
         }
         for patch in p.patches {
             if patch.ready != i + 1 { continue }
-            let field = p.fields[patch.index]
-            let .Number(kind) = field.shape else { fail invalid(field.name, "non-numeric checksum") }
-            let pos = e.starts[patch.index]
-            let sum = calculate(mut b, s, patch, src, e.starts, e.ends)?
-            let expected = widen(mut b, kind, sum)
-            let actual = number(mut b, field, src, pos)?
-            checks.push(quote { verify($pos, $expected, $actual)? })
+            checks.push(.Do { expr: check_patch(mut b, s, p, e, patch, src)? })
         }
         let boundary = i + 1 == p.fields.len() || dynamic(p.fields[i + 1])
         if boundary || checks.len() != 0 {
             let needed = if f.shift != 0 { quote { $at + 1u64 } } else { end }
             steps.push(.Do { expr: quote { require($src, $needed)? } })
         }
-        for check in checks { steps.push(.Do { expr: check }) }
+        for check in move checks { steps.push(move check) }
     }
-    for i in 0..p.fields.len() {
-        let field = p.fields[i]
-        if !(field.role is .Total) { continue }
-        let value = number(mut b, field, src, e.starts[i])?
-        let pos = e.starts[i]
-        let total = e.end
-        steps.push(.Do { expr: quote { verify($pos, $total, $value)? } })
+    if !implicit_end && p.total is .Some(index) && total is .Some(value) {
+        let pos = e.starts[index]
+        let end = e.end
+        steps.push(.Do { expr: quote { verify($pos, $end, $value)? } })
     }
     steps
 }

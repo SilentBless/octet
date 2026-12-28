@@ -5,6 +5,7 @@ priv struct Plan {
     fields: Vec<Field>
     fixed: u64
     dynamic: Vec<u64>
+    total: Option<u64>
     patches: Vec<Calculation>
 }
 
@@ -30,7 +31,7 @@ priv fn max_value(f: Field) -> u64 {
     if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
 }
 
-priv fn link(mut fields: Vec<Field>, variable: Vec<u64>) fails { std.meta.Refused } {
+priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, fixed: u64) -> Option<u64> fails { std.meta.Refused } {
     let total: Option<u64> = .None
     for i in 0..fields.len() {
         let f = fields[i]
@@ -44,6 +45,7 @@ priv fn link(mut fields: Vec<Field>, variable: Vec<u64>) fails { std.meta.Refuse
         let limit = if f.limit < max { f.limit } else { max }
         if f.role is .Total {
             if total is .Some(_) { fail invalid(f.name, "duplicate total length") }
+            if fixed > limit { fail invalid(f.name, "fixed fields exceed total length limit") }
             total = .Some(i)
         }
         if f.role is .Length { target, bias, .. } {
@@ -61,6 +63,7 @@ priv fn link(mut fields: Vec<Field>, variable: Vec<u64>) fails { std.meta.Refuse
         if index >= i || i != variable[variable.len() - 1] { fail invalid(fields[i].name, "ambiguous body length") }
         fields[i].controller = .Some(index)
     }
+    total
 }
 
 priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty) -> Plan fails { std.meta.Refused } {
@@ -81,7 +84,7 @@ priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty) ->
         fixed += fields[i].width
         if dynamic(fields[i]) { variable.push(i) }
     }
-    link(mut fields, variable)?
+    let total = link(mut fields, variable, fixed)?
     let patches = calculations(s, ops)?
     for patch in patches {
         for span in patch.spans {
@@ -89,5 +92,5 @@ priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty) ->
             if span.past > 0 && fields[span.past - 1].shift != 0 { fail invalid(fields[patch.index].name, "range ends inside a byte") }
         }
     }
-    Plan { name: target.name.clone(), fields, fixed, dynamic: variable, patches }
+    Plan { name: target.name.clone(), fields, fixed, dynamic: variable, total, patches }
 }

@@ -5,6 +5,7 @@ priv struct Adapter {
     ops: Operations
     input: std.meta.Ty
     output: std.meta.Ty
+    varint: bool = false
 }
 
 @derive(Copy)
@@ -32,7 +33,8 @@ priv fn raise_error(mut b: std.meta.Builder, s: std.meta.Schema, name: str, ty: 
 }
 
 priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, name: str, marker: std.meta.Ty, def: std.meta.Def) -> Adapter fails { std.meta.Refused } {
-    let .Struct { fields, .. } = std.meta.def_info(s, def).shape else { fail invalid(name, "expected a codec marker") }
+    let codec = std.meta.def_info(s, def)
+    let .Struct { fields, .. } = codec.shape else { fail invalid(name, "expected a codec marker") }
     for field in fields {
         if field.name != "binding" { continue }
         let .Named { def: binding, args } = std.meta.ty_node(s, field.ty) else { break }
@@ -41,7 +43,8 @@ priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, name: str, marker: 
         if args.len() != 3 { break }
         let contract = std.meta.declared_use(s, "octet.Codec")?
         let raise = raise_error(mut b, s, name, args[2])?
-        return Adapter { input: args[0], output: args[1], ops: .Trait { marker, raise, contract } }
+        let varint = codec.path == "octet.Uleb128" || codec.path == "octet.Sleb128" || codec.path == "octet.ZigZag"
+        return Adapter { input: args[0], output: args[1], varint, ops: .Trait { marker, raise, contract } }
     }
     fail invalid(name, "expected binding: octet.Binding<In, Out, E>")
 }

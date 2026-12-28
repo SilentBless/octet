@@ -9,7 +9,7 @@ priv struct Adapter {
 
 @derive(Copy)
 priv enum Operations {
-    Trait { marker: std.meta.Ty, contract: std.meta.Def, result: std.meta.Def, raise: std.meta.Expr }
+    Trait { marker: std.meta.Ty, contract: std.meta.Def, raise: std.meta.Expr }
     Nested { size: std.meta.Def, read: std.meta.Def, write: std.meta.Def, choice: bool }
 }
 
@@ -17,17 +17,13 @@ priv enum Operations {
 priv fn raise_error(mut b: std.meta.Builder, s: std.meta.Schema, name: str, ty: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } {
     let .Named { def, .. } = std.meta.ty_node(s, ty) else { fail invalid(name, "expected an enum error") }
     let .Enum { variants, .. } = std.meta.def_info(s, def).shape else { fail invalid(name, "expected an enum error") }
-    let arms: Vec<std.meta.MatchArm> = []
+    let arms = Vec.with_capacity<std.meta.MatchArm>(variants.len())
     for v in variants {
-        let fields: Vec<std.meta.PatField> = []
-        let args: Vec<std.meta.FieldInit> = []
-        for i in 0..v.fields.len() {
-            let key = v.fields[i].name
-            let pat = std.meta.bind_pat(mut b, "detail${i}")
-            fields.push(std.meta.PatField { name: key.clone(), pat })
-            args.push(std.meta.FieldInit { name: key.clone(), value: std.meta.local(mut b, "detail${i}") })
-        }
-        let pat = std.meta.push_pat(mut b, .Variant { ty: def, variant: v.name.clone(), fields })
+        let pat = std.meta.variant_bind_pat(mut b, def, v.name, "detail_", v.fields)
+        let args: Vec<std.meta.FieldInit> = [
+            std.meta.FieldInit { name: field.name.clone(), value: std.meta.local(mut b, "detail_".concat(field.name)) }
+            for field in v.fields
+        ]
         let cause = if v.positional { std.meta.positional_variant(mut b, def, v.name, args) }
         else { std.meta.push_expr(mut b, .EnumInit { ty: def, type_args: [], variant: v.name.clone(), fields: args }) }
         arms.push(std.meta.arm(mut b, pat, quote { fail $cause }))
@@ -44,31 +40,38 @@ priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, name: str, marker: 
         if info.path != "octet.Binding" && info.generic_path != "octet.Binding" { break }
         if args.len() != 3 { break }
         let contract = std.meta.declared_use(s, "octet.Codec")?
-        let result = std.meta.declared_use(s, "std.Result")?
         let raise = raise_error(mut b, s, name, args[2])?
-        return Adapter { input: args[0], output: args[1], ops: .Trait { marker, raise, contract, result } }
+        return Adapter { input: args[0], output: args[1], ops: .Trait { marker, raise, contract } }
     }
     fail invalid(name, "expected binding: octet.Binding<In, Out, E>")
 }
 
 priv fn codec_call(mut b: std.meta.Builder, a: Adapter, op: str, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
-    let (marker, contract, result, raise) = match a.ops {
-        .Trait { marker, contract, result, raise } => (marker, contract, result, raise)
+    match a.ops {
+        .Trait { marker, contract, raise } => {
+            let call = std.meta.trait_call_typed(mut b, contract, op, [marker], args)
+            let error = std.meta.bind_pat(mut b, "error")
+            quote { match $call {
+                std.Result.Ok { value } => value
+                std.Result.Err { error: $error } => $raise
+            } }
+        }
         .Nested { size, read, write, choice } => {
             if op == "read" { return nested_read(mut b, read, args) }
             let target = if op == "size" { size } else { write }
             let call = std.meta.fn_call(mut b, target, args)
-            if choice && op == "size" { return call }
-            return quote { $call? }
+            if choice && op == "size" { call } else { quote { $call? } }
         }
     }
-    let call = std.meta.trait_call_typed(mut b, contract, op, [marker], args)
-    let ok = std.meta.bind_pat(mut b, "value")
-    let err = std.meta.bind_pat(mut b, "error")
-    let success = std.meta.push_pat(mut b, .Variant { ty: result, variant: "Ok", fields: [std.meta.PatField { name: "value", pat: ok }] })
-    let failure = std.meta.push_pat(mut b, .Variant { ty: result, variant: "Err", fields: [std.meta.PatField { name: "error", pat: err }] })
-    let value = std.meta.local(mut b, "value")
-    std.meta.match_expr(mut b, call, [std.meta.arm(mut b, success, value), std.meta.arm(mut b, failure, raise)])
+}
+
+priv fn decode_value(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
+                     span: std.meta.Expr, i: u64) -> std.meta.Expr {
+    let call = codec_call(mut b, a, "read", [std.meta.read_arg(span)])
+    let pair = std.meta.push_ty(mut b, .Tuple { items: [a.output, t.size] })
+    steps.push(.Let { name: "decoded${i}", ty: pair, value: call })
+    let decoded = std.meta.local(mut b, "decoded${i}")
+    std.meta.field_expr(mut b, decoded, "1")
 }
 
 priv fn decode(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
@@ -78,11 +81,7 @@ priv fn decode(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types,
         quote { if $n - $remaining < $src.len { $n - $remaining } else { $src.len } }
     } else { quote { $src.len } }
     let tail = slice(mut b, src, at, stop)
-    let call = codec_call(mut b, a, "read", [std.meta.read_arg(tail)])
-    let pair = std.meta.push_ty(mut b, .Tuple { items: [a.output, t.size] })
-    steps.push(.Let { name: "decoded${i}", ty: pair, value: call })
-    let decoded = std.meta.local(mut b, "decoded${i}")
-    let count = std.meta.field_expr(mut b, decoded, "1")
+    let count = decode_value(mut b, mut steps, t, a, tail, i)
     let end = quote { checked_extent($tail, $at, $count, $remaining)? }
     steps.push(.Let { name: "end${i}", ty: t.size, value: end })
 }
@@ -99,10 +98,6 @@ priv fn decode_exact(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: 
     let at = e.at[i]
     let end = e.at[i + 1]
     let span = slice(mut b, src, at, end)
-    let call = codec_call(mut b, a, "read", [std.meta.read_arg(span)])
-    let pair = std.meta.push_ty(mut b, .Tuple { items: [a.output, t.size] })
-    steps.push(.Let { name: "decoded${i}", ty: pair, value: call })
-    let decoded = std.meta.local(mut b, "decoded${i}")
-    let count = std.meta.field_expr(mut b, decoded, "1")
+    let count = decode_value(mut b, mut steps, t, a, span, i)
     steps.push(.Do { expr: quote { verify($at, $end - $at, $count)? } })
 }

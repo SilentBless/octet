@@ -6,7 +6,7 @@ namespace octet
 /// A failed codec or checksum can leave partial output. `append` restores the vector length on error.
 @deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put, within_frame, consumed,
     std.Vec, grow, rollback, output,
-    Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, std.Result, buffer_size,
+    Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, buffer_size,
     std.u8.to_u64, std.u16.to_u64, std.u32.to_u64,
     std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
     std.u8.to_i8, std.u16.to_i16, std.u32.to_i32, std.u64.to_i64,
@@ -27,7 +27,7 @@ pub trait Layout {}
 /// `write_with` gives the callback the last variable byte slice, excluding the fixed suffix.
 /// Return the number of bytes filled. On error the scratch space may have changed.
 @deriver(derive_fill, uses: [verify, fit, advance, units, put, capacity, filled,
-    Chunks.borrow, insert_bits, Codec, std.Result,
+    Chunks.borrow, insert_bits, Codec,
     std.u8.to_u64, std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
     std.i8.to_u8, std.i16.to_u16, std.i32.to_u32, std.i64.to_u64,
     std.f32.to_bits, std.f64.to_bits,

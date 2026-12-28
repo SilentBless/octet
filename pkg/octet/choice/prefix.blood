@@ -3,11 +3,11 @@ namespace octet.choice
 @derive(Copy)
 pub struct Frame<T> {
     priv opcode: T
-    priv remaining: u64
+    priv siblings: u64
 }
 
 pub fn Frame.new<T: Copy>(opcode: T) -> Frame<T> {
-    Frame { opcode, remaining: 0 }
+    Frame { opcode, siblings: 0 }
 }
 
 // Decode returns (opcode, byte width, arity). Visit runs after the opcode's children.
@@ -16,30 +16,32 @@ pub fn Frame.new<T: Copy>(opcode: T) -> Frame<T> {
 pub fn walk<T: Copy>(src: [u8], mut stack: [Frame<T>], limit: u64,
                     decode: ([u8]) -> Result<(T, u64, u64), octet.Error>,
                     visit: (T) -> Result<(), octet.Error>) -> u64 fails { octet.Error } {
-    let at = 0u64
+    let rest = src
     let depth = 0u64
     while depth < limit {
-        let (opcode, width, arity) = match decode(src[at..]) {
+        let (opcode, width, arity) = match decode(rest) {
             .Ok(node) => node
-            .Err(error) => fail at_offset(error, at)
+            .Err(error) => fail at_offset(error, src.len - rest.len)
         }
-        if width == 0 || width > src.len - at { fail .InvalidLength { at } }
-        at += width
+        if width == 0 || width > rest.len { fail .InvalidLength { at: src.len - rest.len } }
+        rest = rest[width..]
         if arity != 0 {
-            if depth == stack.len { fail .TooDeep }
-            stack[depth] = Frame { opcode, remaining: arity }
+            if depth >= stack.len { fail .TooDeep }
+            stack[depth] = Frame { opcode, siblings: arity - 1 }
             depth += 1
             continue
         }
         visit(opcode)?
-        while depth > 0 {
+        loop {
+            if depth == 0 { return src.len - rest.len }
             let parent = depth - 1
-            stack[parent].remaining -= 1
-            if stack[parent].remaining != 0 { break }
+            if stack[parent].siblings != 0 {
+                stack[parent].siblings -= 1
+                break
+            }
             visit(stack[parent].opcode)?
             depth = parent
         }
-        if depth == 0 { return at }
     }
     fail .TooDeep
 }

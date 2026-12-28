@@ -1,0 +1,55 @@
+namespace octet.choice
+
+@derive(Copy)
+pub struct Frame<T> {
+    priv opcode: T
+    priv remaining: u64
+}
+
+pub fn Frame.new<T: Copy>(opcode: T) -> Frame<T> {
+    Frame { opcode, remaining: 0 }
+}
+
+// Decode returns (opcode, byte width, arity). Visit runs after the opcode's children.
+// Decode error positions are relative to its input. Walk rebases them to src.
+// The root counts as one level. Stack slots hold only unfinished ancestors.
+pub fn walk<T: Copy>(src: [u8], mut stack: [Frame<T>], limit: u64,
+                    decode: ([u8]) -> Result<(T, u64, u64), octet.Error>,
+                    visit: (T) -> Result<(), octet.Error>) -> u64 fails { octet.Error } {
+    let at = 0u64
+    let depth = 0u64
+    while depth < limit {
+        let (opcode, width, arity) = match decode(src[at..]) {
+            .Ok(node) => node
+            .Err(error) => fail at_offset(error, at)
+        }
+        if width == 0 || width > src.len - at { fail .InvalidLength { at } }
+        at += width
+        if arity != 0 {
+            if depth == stack.len { fail .TooDeep }
+            stack[depth] = Frame { opcode, remaining: arity }
+            depth += 1
+            continue
+        }
+        visit(opcode)?
+        while depth > 0 {
+            let parent = depth - 1
+            stack[parent].remaining -= 1
+            if stack[parent].remaining != 0 { break }
+            visit(stack[parent].opcode)?
+            depth = parent
+        }
+        if depth == 0 { return at }
+    }
+    fail .TooDeep
+}
+
+priv fn at_offset(error: octet.Error, offset: u64) -> octet.Error {
+    match error {
+        .NeedMore { at, missing } => .NeedMore { at: std.u64.saturating_add(offset, at), missing }
+        .Trailing { at } => .Trailing { at: std.u64.saturating_add(offset, at) }
+        .InvalidLength { at } => .InvalidLength { at: std.u64.saturating_add(offset, at) }
+        .Mismatch { at, expected, actual } => .Mismatch { at: std.u64.saturating_add(offset, at), expected, actual }
+        _ => error
+    }
+}

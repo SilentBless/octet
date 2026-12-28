@@ -1,0 +1,22 @@
+namespace octet
+
+@inline
+priv fn frame_end(src: [u8]) -> u64 fails { Error } {
+    require(src, 2)?
+    2 + src[1].to_u64()
+}
+
+@inline
+priv fn frame_matches(end: u64, expected: u64) fails { Error } {
+    if end != expected { fail .InvalidLength { at: 1 } }
+}
+
+priv fn write_unknown(mut dst: [u8], tag: u8, payload: [u8]) -> u64 fails { Error } {
+    if payload.len > 255 { fail .InvalidLength { at: 1 } }
+    let end = 2 + payload.len
+    room(dst, end)?
+    dst[0] = tag
+    dst[1] = payload.len.to_u8()
+    let _ = std.slice.copy_bytes(mut dst[2..end], payload)
+    end
+}

@@ -1,0 +1,155 @@
+namespace wire.choice
+
+@derive(Copy, octet.Choice)
+@octet.Choice(le)
+enum Little {
+    @octet.Choice(tag: 9) Numbers(u8, i8, u16, i16, u32, i32, u64, i64)
+    @octet.Choice(tag: 255) End
+}
+
+@derive(Copy, octet.Choice)
+@octet.Choice(be)
+enum Big {
+    @octet.Choice(tag: 9) Numbers(u8, i8, u16, i16, u32, i32, u64, i64)
+}
+
+@derive(Copy, octet.Choice)
+@octet.Choice(be, framed)
+enum Framed {
+    @octet.Choice(tag: 7) Count(u16)
+    @octet.Choice(tag: 0) End
+    @octet.Choice(unknown) Unknown(u8, [u8])
+}
+
+test "Choice uses the declared little-endian tag and payload widths" {
+    let src = b"\x09\xa5\xfe\x34\x12\xfd\xff\x78\x56\x34\x12\xfc\xff\xff\xff\xef\xcd\xab\x89\x67\x45\x23\x01\xfb\xff\xff\xff\xff\xff\xff\xff\xff"
+    let (value, rest) = Little.read(src)?
+    assert value is .Numbers(165, -2, 0x1234, -3, 0x12345678, -4, 0x0123456789abcdef, -5)
+    assert Little.view(rest)? is .End
+    assert Little.size(value) == 31
+    let dst = [0u8; 32]
+    let written = Little.write(mut dst, value)?
+    assert written == 31 && std.slice.eq(dst[..written], src[..31]) && dst[31] == 0
+}
+
+test "Choice uses big-endian byte order for every multi-byte scalar" {
+    let src = b"\x09\xa5\xfe\x12\x34\xff\xfd\x12\x34\x56\x78\xff\xff\xff\xfc\x01\x23\x45\x67\x89\xab\xcd\xef\xff\xff\xff\xff\xff\xff\xff\xfb"
+    let value = Big.view(src)?
+    assert value is .Numbers(165, -2, 0x1234, -3, 0x12345678, -4, 0x0123456789abcdef, -5)
+    let dst = [0u8; 31]
+    assert Big.write(mut dst, value)? == 31
+    assert std.slice.eq(dst, src)
+}
+
+test "Choice rejects incomplete scalar payloads without accepting extra bytes in view" {
+    let src = b"\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    for i in 0..src.len() {
+        let .Err(.NeedMore { at, missing }) = try Little.read(src[..i]) else { assert false; return }
+        assert at == i && missing == (if i == 0 { 1 } else { src.len() }) - i
+    }
+    assert (try Little.view(b"\xff\x00")) is .Err(.Trailing { at: 1 })
+}
+
+test "Choice checks destination capacity before writing the tag" {
+    let dst = [0xa5u8; 2]
+    assert (try Big.write(mut dst, .Numbers(1, 2, 3, 4, 5, 6, 7, 8))) is .Err(.NoSpace { required: 31 })
+    assert std.slice.eq(dst, b"\xa5\xa5")
+    assert Little.write(mut dst, .End)? == 1 && std.slice.eq(dst, b"\xff\xa5")
+}
+
+test "Framed Choice preserves an unknown payload without consuming the next frame" {
+    let src = b"\x99\x03\xa5\x00\x7f\x07\x02\x12\x34"
+    let before = std.perf.heap_allocs()
+    let (value, rest) = Framed.read(src)?
+    let .Unknown(tag, payload) = value else { assert false; return }
+    assert tag == 0x99 && std.slice.eq(payload, b"\xa5\x00\x7f")
+    assert Framed.view(rest)? is .Count(0x1234)
+    assert Framed.size(value) == 5
+    let dst = [0u8; 9]
+    let width = Framed.write(mut dst, value)?
+    let next = Framed.write(mut dst[width..], .Count(0x1234))?
+    assert width == 5 && next == 4 && std.slice.eq(dst, src)
+    assert std.perf.heap_allocs() == before
+}
+
+test "Framed Choice rejects malformed lengths and unknown variants that shadow known tags" {
+    assert (try Framed.read(b"\x99\x03\xa5")) is .Err(.NeedMore { at: 3, missing: 2 })
+    assert (try Framed.read(b"\x07\x01\xa5\xff")) is .Err(.InvalidLength { at: 1 })
+    assert (try Framed.read(b"\x07\xff")) is .Err(.InvalidLength { at: 1 })
+    let dst = [0xa5u8; 2]
+    let huge = [0u8; 256]
+    assert (try Framed.write(mut dst, .Unknown(0x99, huge))) is .Err(.InvalidLength { at: 1 })
+    assert (try Framed.write(mut dst, .Unknown(7, b"\x12\x34"))) is .Err(.UnknownTag { tag: 7 })
+    assert std.slice.eq(dst, b"\xa5\xa5")
+}
+
+@derive(Copy, octet.Choice)
+@octet.Choice(le)
+enum Op {
+    @octet.Choice(tag: 9) Literal(i32)
+    @octet.Choice(tag: 2) Add
+    @octet.Choice(tag: 7) Multiply
+    @octet.Choice(tag: 4) Neg
+}
+
+priv fn decode(src: [u8]) -> Result<(Op, u64, u64), octet.Error> {
+    try {
+        let (op, rest) = Op.read(src)?
+        let arity = arity_of(op)
+        (op, src.len - rest.len, arity)
+    }
+}
+
+priv fn arity_of(op: Op) -> u64 {
+    match op { .Literal(_) => 0u64, .Neg => 1u64, .Add | .Multiply => 2u64 }
+}
+
+priv fn apply(op: Op, mut values: [i32], mut top: u64) -> Result<(), octet.Error> {
+    let arity = arity_of(op)
+    if top < arity { return .Err(.InvalidLength { at: 0 }) }
+    let at = top - arity
+    if at == values.len { return .Err(.TooDeep) }
+    values[at] = match op {
+        .Literal(value) => value
+        .Neg => -values[at]
+        .Add => values[at] + values[at + 1]
+        .Multiply => values[at] * values[at + 1]
+    }
+    top = at + 1
+    .Ok(())
+}
+
+test "Prefix traversal evaluates Add(Literal(2), Multiply(Neg(Literal(3)), Literal(5)))" {
+    let program = b"\x02\x09\x02\x00\x00\x00\x07\x04\x09\x03\x00\x00\x00\x09\x05\x00\x00\x00\xa5"
+    let stack = [octet.choice.Frame.new(Op.Add); 3]
+    let values = [0i32; 3]
+    let top = 0u64
+    let before = std.perf.heap_allocs()
+    let used = octet.choice.walk(program, mut stack, 4, { src => decode(src) },
+        { op => apply(op, mut values, mut top) })?
+    assert used == 18 && program[used] == 0xa5
+    assert top == 1 && values[0] == -13
+    assert std.perf.heap_allocs() == before
+}
+
+test "Prefix traversal rejects unknown opcodes and independently bounds stack and depth" {
+    let stack = [octet.choice.Frame.new(Op.Add); 2]
+    assert (try octet.choice.walk(b"\x04\x99", mut stack, 3, { src => decode(src) }, { _ => .Ok(()) })) is .Err(.UnknownTag { tag: 0x99 })
+    let program = b"\x04\x04\x09\x01\x00\x00\x00"
+    assert (try octet.choice.walk(program, mut stack, 2, { src => decode(src) }, { _ => .Ok(()) })) is .Err(.TooDeep)
+    assert (try octet.choice.walk(program, mut stack[..1], 3, { src => decode(src) }, { _ => .Ok(()) })) is .Err(.TooDeep)
+}
+
+test "Prefix traversal reports the offset of a truncated child in the whole input" {
+    let stack = [octet.choice.Frame.new(Op.Add); 1]
+    let result = try octet.choice.walk(b"\x04\x09\x01", mut stack, 2, { src => decode(src) }, { _ => .Ok(()) })
+    assert result is .Err(.NeedMore { at: 3, missing: 3 })
+}
+
+test "Prefix traversal refuses a decoder that stalls or steps past the end" {
+    let stack = [octet.choice.Frame.new(Op.Add); 1]
+    for width in [0u64, 2u64] {
+        let result = try octet.choice.walk(b"\x09", mut stack, 1, { _ => .Ok((Op.Add, width, 0u64)) }, { _ => .Ok(()) })
+        assert result is .Err(.InvalidLength { at: 0 })
+    }
+}

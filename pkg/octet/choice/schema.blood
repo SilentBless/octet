@@ -1,0 +1,104 @@
+namespace octet
+
+@derive(Copy)
+pub struct ChoiceAttrs {
+    le: bool = false
+    be: bool = false
+    framed: bool = false
+    tag: i64 = -1
+    unknown: bool = false
+}
+
+priv struct Case {
+    variant: std.meta.Variant
+    tag: u8
+    width: u64
+}
+
+priv struct ChoiceSchema {
+    little: bool
+    framed: bool
+    cases: Vec<Case>
+    unknown: Option<std.meta.Variant>
+}
+
+priv fn width(s: std.meta.Schema, v: std.meta.Variant) -> u64 fails { std.meta.Refused } {
+    let total = 0u64
+    for f in v.fields {
+        let .Scalar { kind } = std.meta.ty_node(s, f.ty) else {
+            fail std.meta.Refused { field: v.name.clone(), reason: "expected a fixed-width numeric payload" }
+        }
+        let bytes = scalar_width(kind)
+        if bytes == 0 {
+            fail std.meta.Refused { field: v.name.clone(), reason: "expected a fixed-width numeric payload" }
+        }
+        total += bytes
+    }
+    total
+}
+
+priv fn is_unknown(s: std.meta.Schema, v: std.meta.Variant) -> bool {
+    if v.fields.len() != 2 { return false }
+    if !(std.meta.ty_node(s, v.fields[0].ty) is .Scalar { kind: .U8 }) { return false }
+    let .Slice { elem } = std.meta.ty_node(s, v.fields[1].ty) else { return false }
+    std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }
+}
+
+priv fn choice_schema(s: std.meta.Schema) -> ChoiceSchema fails { std.meta.Refused } {
+    let target = std.meta.def_info(s, s.target)
+    let .Enum { variants, linear: false } = target.shape else {
+        fail std.meta.Refused { field: "", reason: "Choice requires a non-linear enum" }
+    }
+    if target.type_args.len() != 0 {
+        fail std.meta.Refused { field: "", reason: "Choice requires a non-generic enum" }
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let little = std.meta.attr_bool(attrs, "le")?
+    let big = std.meta.attr_bool(attrs, "be")?
+    let framed = std.meta.attr_bool(attrs, "framed")?
+    if little == big {
+        fail std.meta.Refused { field: "", reason: "select exactly one enum byte order: le or be" }
+    }
+    if std.meta.attr_int(attrs, "tag", -1)? != -1 || std.meta.attr_bool(attrs, "unknown")? {
+        fail std.meta.Refused { field: "", reason: "tag and unknown belong on enum variants" }
+    }
+    let cases: Vec<Case> = []
+    let unknown: Option<std.meta.Variant> = .None
+    let used = [false; 256]
+    for v in variants {
+        if v.fields.len() > 0 && !v.positional {
+            fail std.meta.Refused { field: v.name.clone(), reason: "expected a unit variant or positional payload" }
+        }
+        if std.meta.attr_bool(v.attrs, "le")? || std.meta.attr_bool(v.attrs, "be")? || std.meta.attr_bool(v.attrs, "framed")? {
+            fail std.meta.Refused { field: v.name.clone(), reason: "byte order and framing belong on the enum" }
+        }
+        let tag = std.meta.attr_int(v.attrs, "tag", -1)?
+        if std.meta.attr_bool(v.attrs, "unknown")? {
+            if !framed || std.meta.has_attr(v.attrs, "tag")? || unknown is .Some(_) || !is_unknown(s, v) {
+                fail std.meta.Refused { field: v.name.clone(), reason: "expected one untagged (u8, [u8]) fallback in a framed Choice" }
+            }
+            unknown = .Some(v.clone())
+        } else {
+            if tag < 0 || tag > 255 {
+                fail std.meta.Refused { field: v.name.clone(), reason: "expected an explicit tag between 0 and 255" }
+            }
+            let index = tag.to_u64()
+            if used[index] {
+                fail std.meta.Refused { field: v.name.clone(), reason: "duplicate tag" }
+            }
+            used[index] = true
+            let bytes = width(s, v)?
+            if framed && bytes > 255 {
+                fail std.meta.Refused { field: v.name.clone(), reason: "payload exceeds the one-byte frame length" }
+            }
+            cases.push(Case { variant: v.clone(), tag: tag.to_u8(), width: bytes })
+        }
+    }
+    if cases.len() == 0 && !(unknown is .Some(_)) {
+        fail std.meta.Refused { field: "", reason: "Choice requires at least one variant" }
+    }
+    if cases.len() == 256 && unknown is .Some(v) {
+        fail std.meta.Refused { field: v.name.clone(), reason: "all tags are assigned to known variants" }
+    }
+    ChoiceSchema { little, framed, cases, unknown }
+}

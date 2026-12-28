@@ -36,6 +36,7 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
             let value = read_extent(mut b, p, i, src, e, suffix)?
             steps.push(.Let { name: "end${i}", ty: t.size, value })
         }
+        if f.shape is .Encoded(a) { decode(mut b, mut steps, t, a, src, at, i, suffix) }
         let checks: Vec<std.meta.Expr> = []
         if f.role is .Constant(value) {
             let expected = std.meta.u64_lit(mut b, value)
@@ -56,7 +57,7 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
             let actual = number(mut b, field, src, pos)?
             checks.push(quote { verify($pos, $expected, $actual)? })
         }
-        let boundary = i + 1 == p.fields.len() || p.fields[i + 1].shape is .Body
+        let boundary = i + 1 == p.fields.len() || dynamic(p.fields[i + 1])
         if boundary || checks.len() != 0 {
             let needed = if f.shift != 0 { quote { $at + 1u64 } } else { end }
             steps.push(.Do { expr: quote { require($src, $needed)? } })

@@ -54,3 +54,9 @@ priv fn units(at: u64, length: u64, unit: u64, limit: u64) -> u64 fails { Error 
 priv fn put(mut dst: [u8], at: u64, value: [u8]) {
     let _ = std.slice.copy_bytes(mut dst[at..at + value.len], value)
 }
+
+@inline
+priv fn checked_extent(src: [u8], at: u64, count: u64, suffix: u64) -> u64 fails { Error } {
+    if count > src.len - at { fail .InvalidLength { at } }
+    advance(at, count, suffix)?
+}

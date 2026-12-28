@@ -2,7 +2,7 @@ namespace octet
 
 /// Declare fields in wire order. `read` consumes one prefix, `view` requires an exact match.
 @deriver(derive_layout, uses: [require, exact, room, verify, fit, advance, body_end, units, put,
-    Chunks.borrow, extract_bits, insert_bits,
+    Chunks.borrow, extract_bits, insert_bits, Codec, checked_extent, std.Result,
     std.u8.to_u64, std.u16.to_u64, std.u32.to_u64,
     std.u64.to_u8, std.u64.to_u16, std.u64.to_u32,
     std.u8.to_i8, std.u16.to_i16, std.u32.to_i32, std.u64.to_i64,
@@ -38,9 +38,13 @@ priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
     let inputs: Vec<std.meta.StructField> = []
     let members: Vec<std.meta.StructField> = [std.meta.StructField { name: "raw", ty: t.bytes, private: true }]
     for f in p.fields {
-        if f.role is .Input { inputs.push(std.meta.StructField { name: f.name.clone(), ty: f.ty }) }
+        let input = if f.shape is .Encoded(a) { a.input } else { f.ty }
+        if f.role is .Input { inputs.push(std.meta.StructField { name: f.name.clone(), ty: input }) }
     }
     for i in p.dynamic {
+        if p.fields[i].shape is .Encoded(a) {
+            members.push(std.meta.StructField { name: "value${i}", ty: a.output, private: true })
+        }
         if i != p.dynamic[p.dynamic.len() - 1] {
             members.push(std.meta.StructField { name: "end${i}", ty: t.size, private: true })
         }
@@ -59,7 +63,7 @@ pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         input: std.meta.push_ty(mut b, .Emitted { item: 0 }),
         view: std.meta.push_ty(mut b, .Emitted { item: 1 }),
     }
-    let p = plan(s, t.bytes)?
+    let p = plan(mut b, s, t.bytes)?
     let items = records(p, t)
     let e = edges(mut b, p, .None)
     getters(mut b, mut items, p, t)

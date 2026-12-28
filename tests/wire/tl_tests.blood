@@ -1,0 +1,215 @@
+namespace wire.tl
+
+@derive(Copy)
+pub enum Error {
+    Truncated { required: u64 },
+    NoSpace { required: u64 },
+    TooLong { length: u64, limit: u64 },
+    InvalidLength,
+    InvalidPadding { at: u64 },
+    NegativeCount,
+}
+
+priv const BYTE_LIMIT: u64 = 0xff_ffff
+priv const LONG_LIMIT: u64 = 0x7fff_ffff
+
+@derive(Copy)
+pub struct Bytes {
+    priv binding: octet.Binding<[u8], [u8], Error>,
+}
+
+@derive(Copy)
+pub struct Longs {
+    priv binding: octet.Binding<[u64], LongView, Error>,
+}
+
+@derive(Copy)
+pub struct LongView {
+    priv data: [u8],
+}
+
+pub fn LongView.len(view: LongView) -> u64 {
+    view.data.len() / 8
+}
+
+pub fn LongView.get(view: LongView, index: u64) -> Option<u64> {
+    if index >= view.len() { return .None }
+    .Some(std.bytes.load_u64_le(view.data, index * 8))
+}
+
+priv fn bytes_header(length: u64) -> u64 {
+    if length < 254 { 1 } else { 4 }
+}
+
+priv fn align4(end: u64) -> u64 {
+    (end + 3) & (std.u64.MAX ^ 3)
+}
+
+priv fn bytes_size(length: u64) -> Result<u64, Error> {
+    if length > BYTE_LIMIT { return .Err(.TooLong { length, limit: BYTE_LIMIT }) }
+    .Ok(align4(bytes_header(length) + length))
+}
+
+priv fn read_bytes_header(src: [u8]) -> Result<(u64, u64), Error> {
+    if src.len() == 0 { return .Err(.Truncated { required: 1 }) }
+    let lead = src[0]
+    if lead < 254 { return .Ok((1, lead.to_u64())) }
+    if lead == 255 { return .Err(.InvalidLength) }
+    if src.len() < 4 { return .Err(.Truncated { required: 4 }) }
+    let length = std.bytes.load_u24_le(src, 1).to_u64()
+    if length < 254 { return .Err(.InvalidLength) }
+    .Ok((4, length))
+}
+
+impl octet.Codec<[u8], [u8], Error> for Bytes {
+    fn size(value: [u8]) -> Result<u64, Error> {
+        bytes_size(value.len())
+    }
+
+    fn write(mut dst: [u8], value: [u8]) -> Result<u64, Error> {
+        let length = value.len()
+        let required = bytes_size(length)?
+        if dst.len() < required { return .Err(.NoSpace { required }) }
+        let header = bytes_header(length)
+        if header == 1 {
+            dst[0] = length.to_u8()
+        } else {
+            std.bytes.store_u32_le_slice(mut dst, 0, (length.to_u32() << 8) | 254)
+        }
+        let end = header + length
+        let _ = std.slice.copy_bytes(mut dst[header..end], value)
+        std.slice.fill(mut dst[end..required], 0u8)
+        .Ok(required)
+    }
+
+    fn read(src: [u8]) -> Result<([u8], u64), Error> {
+        let (header, length) = read_bytes_header(src)?
+        let end = header + length
+        let required = align4(end)
+        if src.len() < required { return .Err(.Truncated { required }) }
+        for at in end..required {
+            if src[at] != 0 { return .Err(.InvalidPadding { at }) }
+        }
+        .Ok((src[header..end], required))
+    }
+}
+
+priv fn longs_size(length: u64) -> Result<u64, Error> {
+    if length > LONG_LIMIT { return .Err(.TooLong { length, limit: LONG_LIMIT }) }
+    .Ok(4 + length * 8)
+}
+
+impl octet.Codec<[u64], LongView, Error> for Longs {
+    fn size(value: [u64]) -> Result<u64, Error> {
+        longs_size(value.len())
+    }
+
+    fn write(mut dst: [u8], value: [u64]) -> Result<u64, Error> {
+        let required = longs_size(value.len())?
+        if dst.len() < required { return .Err(.NoSpace { required }) }
+        std.bytes.store_u32_le_slice(mut dst, 0, value.len().to_u32())
+        for i in 0..value.len() {
+            std.bytes.store_u64_le_slice(mut dst, 4 + i * 8, value[i])
+        }
+        .Ok(required)
+    }
+
+    fn read(src: [u8]) -> Result<(LongView, u64), Error> {
+        if src.len() < 4 { return .Err(.Truncated { required: 4 }) }
+        let count = std.bytes.load_u32_le(src, 0).cast_signed()
+        if count < 0 { return .Err(.NegativeCount) }
+        let required = 4 + count.to_u64() * 8
+        if src.len() < required { return .Err(.Truncated { required }) }
+        .Ok((LongView { data: src[4..required] }, required))
+    }
+}
+
+@derive(octet.Layout)
+service Record {
+    fn key() -> Bytes
+    fn values() -> Longs
+}
+
+test "Layout writes TL bytes and little-endian longs without touching the tail" {
+    let dst = [255u8; 26]
+    let values = [0x0102_0304_0506_0708u64, 0x8899_aabb_ccdd_eeffu64]
+    let view = Record.write(mut dst, key: b"ab", values: values)?
+    assert std.slice.eq(view.key(), b"ab")
+    assert view.values().get(0) is .Some(0x0102_0304_0506_0708)
+    assert std.slice.eq(dst, b"\x02ab\x00\x02\x00\x00\x00\x08\x07\x06\x05\x04\x03\x02\x01\xff\xee\xdd\xcc\xbb\xaa\x99\x88\xff\xff")
+}
+
+test "Layout reads TL fields and returns an allocation-free view and exact remainder" {
+    let src = b"\x02ab\x00\x02\x00\x00\x00\x08\x07\x06\x05\x04\x03\x02\x01\xff\xee\xdd\xcc\xbb\xaa\x99\x88\xde\xad"
+    let allocations = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let (view, tail) = Record.read(src)?
+    assert std.slice.eq(view.key(), b"ab")
+    assert view.values().get(0) is .Some(0x0102_0304_0506_0708)
+    assert view.values().get(1) is .Some(0x8899_aabb_ccdd_eeff)
+    assert view.values().get(2) is .None
+    assert view.values().get(std.u64.MAX) is .None
+    assert std.slice.eq(tail, b"\xde\xad")
+    assert std.perf.heap_allocs() == allocations && std.perf.buffer_copies() == copies
+}
+
+test "Layout switches TL bytes headers exactly at 254 and pads before the count" {
+    let payload = [0x66u8; 254]
+    let spare = [0u64; 1]
+    for length in 253..=254 {
+        let dst = [255u8; 265]
+        let view = Record.write(mut dst, key: payload[..length], values: spare[..0])?
+        assert std.slice.eq(view.key(), payload[..length])
+        assert view.values().get(0) is .None
+        let header = if length == 253 { 1u64 } else { 4u64 }
+        if length == 253 {
+            assert std.slice.eq(dst[..header], b"\xfd")
+        } else {
+            assert std.slice.eq(dst[..header], b"\xfe\xfe\x00\x00")
+        }
+        assert std.slice.eq(dst[header..header + length], payload[..length])
+        assert std.slice.eq(dst[header + length..header + length + 7], b"\x00\x00\x00\x00\x00\x00\xff")
+        let (decoded, tail) = Record.read(dst)?
+        assert std.slice.eq(decoded.key(), payload[..length])
+        assert decoded.values().get(0) is .None
+        assert tail.len() == dst.len() - (header + length + 6)
+    }
+}
+
+
+priv fn rejected(src: [u8]) -> Error fails { octet.Error, Error } {
+    let _ = Record.read(src) catch {
+        Error.Truncated { required } => return .Truncated { required }
+        Error.InvalidLength => return .InvalidLength
+        Error.InvalidPadding { at } => return .InvalidPadding { at }
+        Error.NegativeCount => return .NegativeCount
+        _ => ?
+    }
+    assert false
+    .InvalidLength
+}
+
+test "TL rejects every incomplete prefix of a padded record" {
+    let src = b"\x02ab\x00\x01\x00\x00\x00\x08\x07\x06\x05\x04\x03\x02\x01"
+    for end in 0..src.len() {
+        assert rejected(src[..end])? is .Truncated { .. }
+    }
+}
+
+test "TL preserves codec errors for malformed headers, padding and counts" {
+    assert rejected(b"\xff\x00\x00\x00\x00\x00\x00\x00")? is .InvalidLength
+    assert rejected(b"\xfe\x01\x00\x00a\x00\x00\x00\x00\x00\x00\x00")? is .InvalidLength
+    assert rejected(b"\x02ab\x01\x00\x00\x00\x00")? is .InvalidPadding { at: 3 }
+    assert rejected(b"\x02ab\x00\xff\xff\xff\xff")? is .NegativeCount
+    assert rejected(b"\x02ab\x00\xff\xff\xff\x7f")? is .Truncated { required: 17179869180 }
+}
+
+test "TL preflights both fields before writing" {
+    let dst = [255u8; 15]
+    let values = [1u64]
+    let _ = Record.write(mut dst, key: b"ab", values: values) catch {
+        octet.Error.NoSpace { required: 16 } => { assert std.slice.eq(dst, [255u8; 15]); return }
+        _ => ?
+    }
+    assert false
+}

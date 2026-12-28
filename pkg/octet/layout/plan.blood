@@ -54,6 +54,7 @@ priv fn link(mut fields: Vec<Field>, dynamic: Vec<u64>) fails { std.meta.Refused
         fields[i].limit = limit
     }
     for i in dynamic {
+        if fields[i].shape is .Encoded(_) { continue }
         if fields[i].controller is .Some(_) { continue }
         let .Some(index) = total else { fail invalid(fields[i].name, "byte slice has no length") }
         if index >= i || i != dynamic[dynamic.len() - 1] { fail invalid(fields[i].name, "ambiguous body length") }
@@ -61,7 +62,7 @@ priv fn link(mut fields: Vec<Field>, dynamic: Vec<u64>) fails { std.meta.Refused
     }
 }
 
-priv fn plan(s: std.meta.Schema, bytes: std.meta.Ty) -> Plan fails { std.meta.Refused } {
+priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty) -> Plan fails { std.meta.Refused } {
     let target = std.meta.def_info(s, s.target)
     let .Service { ops, mounts, attrs, .. } = target.shape else { fail invalid("", "declare a service of field getters") }
     if ops.len() == 0 || mounts.len() != 0 { fail invalid("", "expected fields without mounts") }
@@ -71,15 +72,15 @@ priv fn plan(s: std.meta.Schema, bytes: std.meta.Ty) -> Plan fails { std.meta.Re
         if path != "octet.le" && path != "octet.be" { fail invalid("", "only byte order belongs on the layout") }
     }
     let fields = Vec.with_capacity<Field>(ops.len())
-    for i in 0..ops.len() { fields.push(describe(s, ops, i, order, bytes)?) }
+    for i in 0..ops.len() { fields.push(describe(mut b, s, ops, i, order, bytes)?) }
     pack(mut fields)?
     let fixed = 0u64
-    let dynamic: Vec<u64> = []
+    let variable: Vec<u64> = []
     for i in 0..fields.len() {
         fixed += fields[i].width
-        if fields[i].shape is .Body { dynamic.push(i) }
+        if dynamic(fields[i]) { variable.push(i) }
     }
-    link(mut fields, dynamic)?
+    link(mut fields, variable)?
     let patches = calculations(s, ops)?
     for patch in patches {
         for span in patch.spans {
@@ -87,5 +88,5 @@ priv fn plan(s: std.meta.Schema, bytes: std.meta.Ty) -> Plan fails { std.meta.Re
             if span.past > 0 && fields[span.past - 1].shift != 0 { fail invalid(fields[patch.index].name, "range ends inside a byte") }
         }
     }
-    Plan { name: target.name.clone(), fields, fixed, dynamic, patches }
+    Plan { name: target.name.clone(), fields, fixed, dynamic: variable, patches }
 }

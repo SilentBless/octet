@@ -25,6 +25,7 @@ priv enum Shape {
     Number(std.meta.Scalar)
     Bytes
     Body
+    Encoded(Adapter)
 }
 
 priv struct Field {
@@ -128,7 +129,7 @@ priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i
     if f.validator is .Some(_) && !(f.role is .Input) { fail invalid(f.name, "validate an input, not a derived field") }
 }
 
-priv fn describe(s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64, order: Order, bytes: std.meta.Ty) -> Field fails { std.meta.Refused } {
+priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64, order: Order, bytes: std.meta.Ty) -> Field fails { std.meta.Refused } {
     let op = ops[i]
     let sig = op.sig
     if sig.params.len() != 0 || sig.fails.len() != 0 || op.symbol is .Some(_) {
@@ -153,8 +154,14 @@ priv fn describe(s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64, order: Or
         .Slice { elem } => {
             if !(std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }) { fail invalid(f.name, "expected a byte slice") }
         }
+        .Named { def, .. } => {
+            let a = adapter(mut b, s, sig.name, sig.return_type, def)?
+            f.shape = .Encoded(a)
+            f.ty = a.output
+        }
         _ => fail invalid(f.name, "unsupported field type")
     }
     attributes(mut f, s, ops, i)?
+    if f.shape is .Encoded(_) && f.validator is .Some(_) { fail invalid(f.name, "validate encoded values inside their codec") }
     f
 }

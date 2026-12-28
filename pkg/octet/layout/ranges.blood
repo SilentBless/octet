@@ -10,56 +10,37 @@ pub trait except {}
 pub trait before_self {}
 
 @derive(Copy)
-priv enum RangeMode { Over, Except, BeforeSelf }
-
-@derive(Copy)
 priv struct CalculationSpan { first: u64, past: u64 }
 
 priv struct Calculation {
     index: u64,
     ready: u64,
-    ty: std.meta.Ty,
     spans: Vec<CalculationSpan>,
     callback: std.meta.Def,
     fallible: bool,
 }
 
-priv fn range_mode(path: str) -> Option<RangeMode> {
-    match path {
-        "octet.over" => .Some(.Over),
-        "octet.except" => .Some(.Except),
-        "octet.before_self" => .Some(.BeforeSelf),
-        _ => .None,
-    }
-}
-
-priv fn range_selection(ops: Vec<std.meta.OpSig>, index: u64, mode: RangeMode, args: Vec<std.meta.AttrArg>) -> Vec<CalculationSpan> fails { std.meta.Refused } {
+priv fn range_selection(ops: Vec<std.meta.OpSig>, index: u64, path: str, args: Vec<std.meta.AttrArg>) -> Vec<CalculationSpan> fails { std.meta.Refused } {
     let field = ops[index].sig.name
-    let inverse = mode is .Except
-    let selected = Vec.with_capacity<bool>(ops.len())
-    for i in 0..ops.len() {
-        selected.push(inverse || (mode is .BeforeSelf && i < index))
+    if path == "octet.before_self" {
+        if args.len() != 1 { fail invalid(field, "before_self accepts only the callback") }
+        if index == 0 { fail invalid(field, "empty range selection") }
+        return [CalculationSpan { first: 0, past: index }]
     }
-    let names = 0u64
+    let inverse = path == "octet.except"
+    if args.len() == 1 { fail invalid(field, "expected at least one range field") }
+    let selected = Vec.filled<bool>(ops.len(), inverse)
     for a in args {
         if a.key == "using" || a.key == "try_using" { continue }
-        if mode is .BeforeSelf || !(a.value is .Bool { value: true }) {
-            fail std.meta.Refused { field: field.clone(), reason: "expected a positional field name" }
-        }
+        if !flag(a) { fail invalid(field, "expected a positional field name") }
         let at = range_field_index(ops, index, a.key)?
         if selected[at] != inverse {
-            fail std.meta.Refused { field: field.clone(), reason: "duplicate range field ${a.key}" }
+            fail invalid(field, "duplicate range field ${a.key}")
         }
         selected[at] = !inverse
-        names += 1
-    }
-    if !(mode is .BeforeSelf) && names == 0 {
-        fail std.meta.Refused { field: field.clone(), reason: "expected at least one range field" }
     }
     let spans = merge_range_fields(selected)
-    if spans.len() == 0 {
-        fail std.meta.Refused { field: field.clone(), reason: "empty range selection" }
-    }
+    if spans.is_empty() { fail invalid(field, "empty range selection") }
     spans
 }
 
@@ -68,7 +49,7 @@ priv fn range_field_index(ops: Vec<std.meta.OpSig>, own: u64, name: str) -> u64 
     for i in 0..ops.len() {
         if ops[i].sig.name == name { return i }
     }
-    fail std.meta.Refused { field: ops[own].sig.name.clone(), reason: "unknown range field ${name}" }
+    fail invalid(ops[own].sig.name, "unknown range field ${name}")
 }
 
 priv fn merge_range_fields(selected: Vec<bool>) -> Vec<CalculationSpan> {
@@ -83,33 +64,16 @@ priv fn merge_range_fields(selected: Vec<bool>) -> Vec<CalculationSpan> {
     spans
 }
 
-priv fn is_calculation_type(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
-    std.meta.ty_node(s, ty) is .Scalar { kind: .U8 | .U16 | .U32 | .U64 }
-}
-
-priv fn describe_calculation(s: std.meta.Schema, ops: Vec<std.meta.OpSig>, index: u64) -> Option<Calculation> fails { std.meta.Refused } {
-    let op = ops[index]
-    let calculation: Option<Calculation> = .None
-    for a in op.attrs {
-        let .Some(mode) = range_mode(std.meta.def_info(s, a.by).path) else { continue }
-        if calculation is .Some(_) {
-            fail std.meta.Refused { field: op.sig.name.clone(), reason: "expected only one range attribute" }
-        }
-        let using = std.meta.attr_fn(a.args, "using")?
-        let try_using = std.meta.attr_fn(a.args, "try_using")?
-        let (callback, fallible) = match (using, try_using) {
-            (.Some(f), .None) => (f, false),
-            (.None, .Some(f)) => (f, true),
-            _ => fail std.meta.Refused { field: op.sig.name.clone(), reason: "expected exactly one of using or try_using" },
-        }
-        let ty = op.sig.return_type
-        if !is_calculation_type(s, ty) {
-            fail std.meta.Refused { field: op.sig.name.clone(), reason: "a computed field must return u8, u16, u32 or u64" }
-        }
-        let spans = range_selection(ops, index, mode, a.args)?
-        calculation = .Some(Calculation { index, ready: 0, ty, spans: move spans, callback, fallible })
+priv fn calculation(ops: Vec<std.meta.OpSig>, index: u64, path: str, args: Vec<std.meta.AttrArg>) -> Calculation fails { std.meta.Refused } {
+    let using = std.meta.attr_fn(args, "using")?
+    let try_using = std.meta.attr_fn(args, "try_using")?
+    let (callback, fallible) = match (using, try_using) {
+        (.Some(f), .None) => (f, false)
+        (.None, .Some(f)) => (f, true)
+        _ => fail invalid(ops[index].sig.name, "expected exactly one of using or try_using")
     }
-    move calculation
+    let spans = range_selection(ops, index, path, args)?
+    Calculation { index, ready: 0, spans, callback, fallible }
 }
 
 priv fn calculation_ready(c: Calculation, ready: Vec<u64>) -> u64 {
@@ -124,61 +88,48 @@ priv fn calculation_ready(c: Calculation, ready: Vec<u64>) -> u64 {
     after
 }
 
-priv fn calculations(s: std.meta.Schema, ops: Vec<std.meta.OpSig>) -> Vec<Calculation> fails { std.meta.Refused } {
-    let pending = Vec.with_capacity<Option<Calculation>>(ops.len())
-    let ready = Vec.with_capacity<u64>(ops.len())
-    let remaining = 0u64
-    for i in 0..ops.len() {
-        let c = describe_calculation(s, ops, i)?
-        if c is .Some(_) { remaining += 1; ready.push(0) }
-        else { ready.push(i + 1) }
-        pending.push(move c)
+// Zero means the checksum still depends on another pending checksum.
+priv fn schedule(fields: Vec<Field>, move pending: Vec<Calculation>) -> Vec<Calculation> fails { std.meta.Refused } {
+    if pending.is_empty() { return [] }
+    let ready = Vec.with_capacity<u64>(fields.len())
+    for i in 0..fields.len() {
+        ready.push(if fields[i].role is .Computed { 0u64 } else { i + 1 })
     }
-    let sorted = Vec.with_capacity<Calculation>(remaining)
-    while sorted.len() < remaining {
+    for patch in pending {
+        let name = fields[patch.index].name
+        for span in patch.spans {
+            if span.first > 0 && fields[span.first - 1].shift != 0 { fail invalid(name, "range starts inside a byte") }
+            if fields[span.past - 1].shift != 0 { fail invalid(name, "range ends inside a byte") }
+        }
+    }
+    let sorted = Vec.with_capacity<Calculation>(pending.len())
+    while !pending.is_empty() {
+        let blocked: Vec<Calculation> = []
         let before = sorted.len()
-        for i in 0..pending.len() {
-            let .Some(c) = pending[i] else { continue }
-            let after = calculation_ready(c, ready)
-            if after == 0 { continue }
-            let .Some(done) = (pending.take(i) ?? .None) else { continue }
-            done.ready = after
-            ready[i] = after
-            sorted.push(move done)
+        for patch in move pending {
+            let after = calculation_ready(patch, ready)
+            if after == 0 { blocked.push(move patch); continue }
+            ready[patch.index] = after
+            patch.ready = after
+            sorted.push(move patch)
         }
-        if sorted.len() == before {
-            for i in 0..pending.len() {
-                if pending[i] is .Some(_) {
-                    fail std.meta.Refused { field: ops[i].sig.name.clone(), reason: "cycle in computed fields" }
-                }
-            }
-            fail std.meta.Refused { field: "", reason: "cycle in computed fields" }
-        }
+        if sorted.len() == before { fail invalid(fields[blocked[0].index].name, "cycle in computed fields") }
+        pending = move blocked
     }
     sorted
 }
 
-priv fn calculate(mut b: std.meta.Builder, s: std.meta.Schema, c: Calculation, raw: std.meta.Expr, starts: Vec<std.meta.Expr>, ends: Vec<std.meta.Expr>) -> std.meta.Expr fails { std.meta.Refused } {
-    let borrow = std.meta.declared_use(s, "octet.Chunks.borrow")?
-    let bytes = std.meta.push_ty(mut b, .Scalar { kind: .U8 })
-    let part = std.meta.push_ty(mut b, .Slice { elem: bytes })
-    let parts = std.meta.push_ty(mut b, .Array { len: c.spans.len().to_u32(), elem: part })
+priv fn calculate(mut b: std.meta.Builder, c: Calculation, raw: std.meta.Expr, e: Edges, bytes: std.meta.Ty) -> std.meta.Expr {
+    let parts = std.meta.push_ty(mut b, .Array { len: c.spans.len().to_u32(), elem: bytes })
     let items = Vec.with_capacity<std.meta.ListItem>(c.spans.len())
     for span in c.spans {
-        if span.first >= starts.len() || span.past > ends.len() {
-            fail std.meta.Refused { field: "", reason: "computed field range has no byte bounds" }
-        }
-        let value = std.meta.push_expr(mut b, .ByteSlice { base: raw, start: starts[span.first], end: ends[span.past - 1] })
+        let value = slice(mut b, raw, e.at[span.first], e.at[span.past])
         items.push(.Value { expr: value })
     }
     let value = std.meta.push_expr(mut b, .List { items: move items, clause: .None })
-    let name = std.meta.numbered("octet_checksum_parts_", c.index)
-    let local = std.meta.local(mut b, name)
-    let chunks = std.meta.fn_call(mut b, borrow, [std.meta.read_arg(local)])
+    let local = std.meta.local(mut b, "parts")
+    let chunks = quote { Chunks.borrow($local) }
     let call = std.meta.fn_call(mut b, c.callback, [std.meta.read_arg(chunks)])
-    let result = if c.fallible { std.meta.push_expr(mut b, .Propagate { value: call }) } else { call }
-    let result_name = std.meta.numbered("octet_checksum_value_", c.index)
-    let result_ref = std.meta.local(mut b, result_name)
-    let body = std.meta.let_expr(mut b, result_name, c.ty, result, result_ref)
-    std.meta.let_expr(mut b, name, parts, value, body)
+    let result = if c.fallible { quote { $call? } } else { call }
+    std.meta.let_expr(mut b, "parts", parts, value, result)
 }

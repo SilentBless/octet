@@ -26,7 +26,7 @@ priv fn append_writer(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s:
     let start = std.meta.local(mut b, "start")
     let span = std.meta.local(mut b, "span")
     let end = e.end
-    let writes = stores(mut b, s, p, e, span, values, .Write)?
+    let writes = stores(mut b, p, t, e, span, values, .Write)?
     let body = std.meta.seq(mut b, writes, end)
     body = std.meta.let_expr(mut b, "span", t.bytes, quote { output(mut $dst, $start) }, body)
     body = std.meta.push_expr(mut b, .Errdefer { action: quote { rollback(mut $dst, $start) }, body })

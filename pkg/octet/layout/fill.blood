@@ -4,8 +4,8 @@ priv fn capacity(dst: [u8], at: u64, suffix: u64, limit: u64, total: u64) -> u64
     let fixed = at + suffix
     fit(fixed, total)?
     room(dst, fixed)?
-    let available = (if dst.len < total { dst.len } else { total }) - fixed
-    at + (if available < limit { available } else { limit })
+    let available = std.num.min(dst.len, total) - fixed
+    at + std.num.min(available, limit)
 }
 
 priv fn filled(at: u64, stop: u64, count: u64) -> u64 fails { Error } {
@@ -17,14 +17,12 @@ priv fn fill_limit(p: Plan, index: u64) -> u64 {
     let .Some(controller) = p.fields[index].controller else { return std.u64.MAX }
     let field = p.fields[controller]
     let .Length { unit, bias, .. } = field.role else { return std.u64.MAX }
-    let count = field.limit - bias
-    if count > std.u64.MAX / unit { return std.u64.MAX }
-    count * unit
+    std.u64.saturating_mul(field.limit - bias, unit)
 }
 
 priv fn fill_body(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, p: Plan, t: Types, e: Edges, i: u64, suffix: u64) {
     let dst = std.meta.param(mut b, 0)
-    let at = e.starts[i]
+    let at = e.at[i]
     let tail = std.meta.u64_lit(mut b, suffix)
     let limit = std.meta.u64_lit(mut b, fill_limit(p, i))
     let stop = std.meta.local(mut b, "stop")
@@ -36,24 +34,18 @@ priv fn fill_body(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, p: Pla
     let value = quote { filled($at, $stop, $call?)? }
     steps.push(.Let { name: "end${i}", ty: t.size, value })
     if p.fields[i].validator is .Some(cb) {
-        let data = slice(mut b, dst, at, e.ends[i])
+        let data = slice(mut b, dst, at, e.at[i + 1])
         steps.push(.Do { expr: validator(mut b, cb, data) })
     }
 }
 
 // Only the last variable field has a known amount of space after reserving the suffix.
-priv fn fill_writer(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema,
+priv fn fill_writer(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>,
                     p: Plan, t: Types, e: Edges) fails { std.meta.Refused } {
     if p.dynamic.len() == 0 { fail invalid("", "Fill requires a variable byte slice") }
     let index = p.dynamic[p.dynamic.len() - 1]
     if !(p.fields[index].shape is .Body) { fail invalid("", "the last variable field must be a byte slice") }
-    let fields: Vec<std.meta.StructField> = []
-    for i in 0..p.fields.len() {
-        let f = p.fields[i]
-        if i == index || !(f.role is .Input) { continue }
-        let ty = if f.shape is .Encoded(a) { a.input } else { f.ty }
-        fields.push(std.meta.StructField { name: f.name.clone(), ty })
-    }
+    let fields = input_fields(p, .Some(index))
     let args: Vec<std.meta.ParamSig> = [param("dst", t.bytes, .Inout)]
     let header = std.meta.push_ty(mut b, .Emitted { item: items.len() })
     if fields.len() != 0 { args.push(param("fields", header, .Read)) }
@@ -63,7 +55,7 @@ priv fn fill_writer(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: s
     let values = std.meta.param(mut b, 1)
     let dst = std.meta.param(mut b, 0)
     let steps = preflight(mut b, p, t, e, values, .Fill(index))
-    let writes = stores(mut b, s, p, e, dst, values, .Fill(index))?
+    let writes = stores(mut b, p, t, e, dst, values, .Fill(index))?
     let body = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, e.end))
     items.push(method("${p.name}.write_with", move args, t.size, body))
 }

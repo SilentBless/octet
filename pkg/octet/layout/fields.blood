@@ -55,15 +55,17 @@ priv fn invalid(field: str, reason: str) -> std.meta.Refused {
     std.meta.Refused { field: field.clone(), reason: reason.clone() }
 }
 
-priv fn byte_order(name: str, attrs: Vec<std.meta.Attr>, default_order: Order, s: std.meta.Schema) -> Order fails { std.meta.Refused } {
-    let order: Order = .Unset
-    for a in attrs {
-        let path = std.meta.def_info(s, a.by).path
-        if path != "octet.be" && path != "octet.le" { continue }
-        if !(order is .Unset) || a.args.len() != 0 { fail invalid(name, "expected one byte order without arguments") }
-        order = if path == "octet.be" { .Big } else { .Little }
+priv fn dynamic(f: Field) -> bool {
+    f.shape is .Body | .Encoded(_)
+}
+
+priv fn byte_order(name: str, current: Order, path: str, attr: std.meta.Attr) -> Order fails { std.meta.Refused } {
+    if !(current is .Unset) || !attr.args.is_empty() { fail invalid(name, "expected one byte order without arguments") }
+    match path {
+        "octet.be" => .Big
+        "octet.le" => .Little
+        _ => fail invalid(name, "only byte order belongs on the layout")
     }
-    if order is .Unset { default_order } else { order }
 }
 
 priv fn flag(a: std.meta.AttrArg) -> bool {
@@ -103,12 +105,15 @@ priv fn integer_arg(name: str, args: Vec<std.meta.AttrArg>, key: str) -> u64 fai
     n.to_u64()
 }
 
-priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, index: u64) fails { std.meta.Refused } {
+priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, index: u64,
+                   default_order: Order, mut patches: Vec<Calculation>) fails { std.meta.Refused } {
+    let order: Order = .Unset
     for a in ops[index].attrs {
         let path = std.meta.def_info(s, a.by).path
         match path {
             "octet.be" | "octet.le" => {
                 if !(f.shape is .Number(_)) || f.width < 2 { fail invalid(f.name, "byte order requires a multi-byte scalar") }
+                order = byte_order(f.name, order, path, a)?
             }
             "octet.bits" => {
                 let bits = integer_arg(f.name, a.args, "width")?
@@ -132,32 +137,37 @@ priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i
             "octet.nested" => {
                 if !(f.shape is .Encoded(_)) { fail invalid(f.name, "expected a nested layout or choice") }
             }
-            "octet.over" | "octet.except" | "octet.before_self" => set_role(mut f, .Computed)?
+            "octet.over" | "octet.except" | "octet.before_self" => {
+                set_role(mut f, .Computed)?
+                patches.push(calculation(ops, index, path, a.args)?)
+            }
             _ => fail invalid(f.name, "unrecognized layout attribute")
         }
-        if std.meta.has_attr(a.args, "limit")? && (f.role is .Length { .. } || f.role is .Total) {
+        if (f.role is .Length { .. } || f.role is .Total) && std.meta.has_attr(a.args, "limit")? {
             let limit = std.meta.attr_int(a.args, "limit", -1)?
             if limit < 0 { fail invalid(f.name, "negative length limit") }
             f.limit = limit.to_u64()
         }
     }
+    if order is .Unset { order = default_order }
+    if f.shape is .Number(_) && f.width > 1 && order is .Unset { fail invalid(f.name, "missing byte order") }
+    f.big = order is .Big
     if f.validator is .Some(_) && !(f.role is .Input) { fail invalid(f.name, "validate an input, not a derived field") }
 }
 
-priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64, order: Order, bytes: std.meta.Ty) -> Field fails { std.meta.Refused } {
+priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64,
+                 order: Order, bytes: std.meta.Ty, mut patches: Vec<Calculation>) -> Field fails { std.meta.Refused } {
     let op = ops[i]
     let sig = op.sig
     if sig.params.len() != 0 || sig.fails.len() != 0 || op.symbol is .Some(_) {
         fail invalid(sig.name, "fields must be infallible zero-argument getters")
     }
     if sig.name == "bytes" { fail invalid(sig.name, "bytes is reserved for the complete wire image") }
-    let endian = byte_order(sig.name, op.attrs, order, s)?
-    let f = Field { name: sig.name.clone(), ty: bytes, shape: .Body, width: 0, big: endian is .Big }
+    let f = Field { name: sig.name.clone(), ty: bytes, shape: .Body, width: 0, big: false }
     match std.meta.ty_node(s, sig.return_type) {
         .Scalar { kind } => {
             f.width = scalar_width(kind)
             if f.width == 0 { fail invalid(f.name, "unsupported scalar type") }
-            if f.width > 1 && endian is .Unset { fail invalid(f.name, "missing byte order") }
             f.ty = sig.return_type
             f.shape = .Number(kind)
         }
@@ -180,7 +190,7 @@ priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.
         }
         _ => fail invalid(f.name, "unsupported field type")
     }
-    attributes(mut f, s, ops, i)?
+    attributes(mut f, s, ops, i, order, mut patches)?
     if f.shape is .Encoded(_) && f.validator is .Some(_) { fail invalid(f.name, "validate encoded values inside their codec") }
     f
 }

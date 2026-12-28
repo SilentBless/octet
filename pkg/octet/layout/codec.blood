@@ -51,10 +51,6 @@ priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, name: str, marker: 
     fail invalid(name, "expected binding: octet.Binding<In, Out, E>")
 }
 
-priv fn dynamic(f: Field) -> bool {
-    f.shape is .Body | .Encoded(_)
-}
-
 priv fn codec_call(mut b: std.meta.Builder, a: Adapter, op: str, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
     let (marker, contract, result, raise) = match a.ops {
         .Trait { marker, contract, result, raise } => (marker, contract, result, raise)
@@ -100,8 +96,8 @@ priv fn encode(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, a: Adapte
 
 priv fn decode_exact(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
                      src: std.meta.Expr, e: Edges, i: u64) {
-    let at = e.starts[i]
-    let end = e.ends[i]
+    let at = e.at[i]
+    let end = e.at[i + 1]
     let span = slice(mut b, src, at, end)
     let call = codec_call(mut b, a, "read", [std.meta.read_arg(span)])
     let pair = std.meta.push_ty(mut b, .Tuple { items: [a.output, t.size] })

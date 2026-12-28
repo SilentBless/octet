@@ -53,13 +53,20 @@ priv fn method(name: str, move params: Vec<std.meta.ParamSig>, result: std.meta.
     .Fn { name: name.clone(), params: move params, return_type: result, needs: [], overflow: .Default, body }
 }
 
-priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
-    let inputs: Vec<std.meta.StructField> = []
-    let members: Vec<std.meta.StructField> = [std.meta.StructField { name: "raw", ty: t.bytes, private: true }]
-    for f in p.fields {
-        let input = if f.shape is .Encoded(a) { a.input } else { f.ty }
-        if f.role is .Input { inputs.push(std.meta.StructField { name: f.name.clone(), ty: input }) }
+priv fn input_fields(p: Plan, skip: Option<u64>) -> Vec<std.meta.StructField> {
+    let fields: Vec<std.meta.StructField> = []
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        if !(f.role is .Input) { continue }
+        if skip is .Some(index) && i == index { continue }
+        let ty = if f.shape is .Encoded(a) { a.input } else { f.ty }
+        fields.push(std.meta.StructField { name: f.name.clone(), ty })
     }
+    fields
+}
+
+priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
+    let members: Vec<std.meta.StructField> = [std.meta.StructField { name: "raw", ty: t.bytes, private: true }]
     for i in p.dynamic {
         if p.fields[i].shape is .Encoded(a) {
             members.push(std.meta.StructField { name: "value${i}", ty: a.output, private: true })
@@ -68,7 +75,7 @@ priv fn records(p: Plan, t: Types) -> Vec<std.meta.Item> {
             members.push(std.meta.StructField { name: "end${i}", ty: t.size, private: true })
         }
     }
-    [std.meta.Item.Struct { name: "${p.name}.Fields", fields: inputs },
+    [std.meta.Item.Struct { name: "${p.name}.Fields", fields: input_fields(p, .None) },
      std.meta.Item.Struct { name: "${p.name}.View", fields: members },
      std.meta.Item.Struct { name: "${p.name}.Spec", fields: [
          std.meta.StructField { name: "input", ty: t.input, private: true },
@@ -94,7 +101,7 @@ pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let items = records(p, t)
     let e = edges(mut b, p, .None)
     getters(mut b, mut items, p, t)
-    readers(mut b, mut items, s, p, t, e)?
+    readers(mut b, mut items, p, t, e)?
     writers(mut b, mut items, s, p, t, e)?
     std.meta.items(b, items)
 }
@@ -106,6 +113,6 @@ pub fn derive_fill(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let p = plan(mut b, s, t.bytes)?
     let items: Vec<std.meta.Item> = []
     let e = edges(mut b, p, .None)
-    fill_writer(mut b, mut items, s, p, t, e)?
+    fill_writer(mut b, mut items, p, t, e)?
     std.meta.items(b, items)
 }

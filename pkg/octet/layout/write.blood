@@ -15,7 +15,7 @@ priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: 
             continue
         }
         let arg = std.meta.field_expr(mut b, values, f.name)
-        let at = e.starts[i]
+        let at = e.at[i]
         if f.shape is .Bytes {
             let width = std.meta.u64_lit(mut b, f.width)
             steps.push(.Do { expr: quote { verify($at, $width, $arg.len)? } })
@@ -37,8 +37,8 @@ priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: 
     for i in 0..p.fields.len() {
         let f = p.fields[i]
         if f.role is .Length { target, unit, bias } {
-            let start = e.starts[target]
-            let end = e.ends[target]
+            let start = e.at[target]
+            let end = e.at[target + 1]
             let scale = std.meta.u64_lit(mut b, unit)
             let limit = std.meta.u64_lit(mut b, f.limit)
             let base = std.meta.u64_lit(mut b, bias)
@@ -55,16 +55,16 @@ priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: 
     steps
 }
 
-priv fn stores(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, e: Edges, dst: std.meta.Expr, values: std.meta.Expr, mode: Mode) -> Vec<std.meta.Step> fails { std.meta.Refused } {
+priv fn stores(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, dst: std.meta.Expr, values: std.meta.Expr, mode: Mode) -> Vec<std.meta.Step> fails { std.meta.Refused } {
     let steps: Vec<std.meta.Step> = []
     for i in 0..p.fields.len() {
         if mode is .Fill(index) && i == index { continue }
         let f = p.fields[i]
-        let at = e.starts[i]
+        let at = e.at[i]
         let .Number(kind) = f.shape else {
             let arg = std.meta.field_expr(mut b, values, f.name)
             if f.shape is .Encoded(a) {
-                encode(mut b, mut steps, a, dst, arg, at, e.ends[i])
+                encode(mut b, mut steps, a, dst, arg, at, e.at[i + 1])
             } else {
                 steps.push(.Do { expr: quote { put(mut $dst, $at, $arg) } })
             }
@@ -90,10 +90,10 @@ priv fn stores(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, e: Edges, d
         let i = patch.index
         let f = p.fields[i]
         let .Number(kind) = f.shape else { fail invalid(f.name, "non-numeric checksum") }
-        let sum = calculate(mut b, s, patch, dst, e.starts, e.ends)?
+        let sum = calculate(mut b, patch, dst, e, t.bytes)
         steps.push(.Let { name: "sum${i}", ty: f.ty, value: sum })
         let value = std.meta.local(mut b, "sum${i}")
-        steps.push(.Do { expr: store_scalar(mut b, kind, f.big, dst, e.starts[i], value) })
+        steps.push(.Do { expr: store_scalar(mut b, kind, f.big, dst, e.at[i], value) })
     }
     steps
 }
@@ -108,7 +108,7 @@ priv fn writers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.m
     let steps = preflight(mut b, p, t, e, values, .Write)
     append_writer(mut b, mut items, s, p, t, e, steps)?
     steps.push(.Do { expr: quote { room($dst, $end)? } })
-    let writes = stores(mut b, s, p, e, dst, values, .Write)?
+    let writes = stores(mut b, p, t, e, dst, values, .Write)?
     let encoded = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, end))
     let params: Vec<std.meta.ParamSig> = [param("dst", t.bytes, .Inout), param("fields", t.input, .Read)]
     items.push(method("${p.name}.encode", move params, t.size, encoded))

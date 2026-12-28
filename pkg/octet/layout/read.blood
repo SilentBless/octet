@@ -17,11 +17,11 @@ priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, controller: u64, e
     }
     let .Length { unit, bias, .. } = f.role else { fail invalid(f.name, "missing length") }
     let src = std.meta.param(mut b, 0)
-    let value = number(mut b, f, src, e.starts[controller])?
+    let value = number(mut b, f, src, e.at[controller])?
     let base = std.meta.u64_lit(mut b, bias)
     let scale = std.meta.u64_lit(mut b, unit)
     let limit = std.meta.u64_lit(mut b, f.limit)
-    let start = e.starts[i]
+    let start = e.at[i]
     quote { body_end($start, $value, $limit, $scale, $base, $tail)? }
 }
 
@@ -30,18 +30,18 @@ priv fn validator(mut b: std.meta.Builder, callback: std.meta.Def, value: std.me
     quote { $call? }
 }
 
-priv fn check_patch(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, e: Edges,
+priv fn check_patch(mut b: std.meta.Builder, t: Types, p: Plan, e: Edges,
                     patch: Calculation, src: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
     let field = p.fields[patch.index]
     let .Number(kind) = field.shape else { fail invalid(field.name, "non-numeric checksum") }
-    let pos = e.starts[patch.index]
-    let sum = calculate(mut b, s, patch, src, e.starts, e.ends)?
+    let pos = e.at[patch.index]
+    let sum = calculate(mut b, patch, src, e, t.bytes)
     let expected = widen(mut b, kind, sum)
     let actual = number(mut b, field, src, pos)?
     quote { verify($pos, $expected, $actual)? }
 }
 
-priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Types, e: Edges) -> Vec<std.meta.Step> fails { std.meta.Refused } {
+priv fn read_steps(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges) -> Vec<std.meta.Step> fails { std.meta.Refused } {
     let src = std.meta.param(mut b, 0)
     let steps: Vec<std.meta.Step> = []
     let suffix = p.fixed
@@ -49,8 +49,8 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
     let implicit_end = false
     for i in 0..p.fields.len() {
         let f = p.fields[i]
-        let at = e.starts[i]
-        let end = e.ends[i]
+        let at = e.at[i]
+        let end = e.at[i + 1]
         suffix -= f.width
         if f.controller is .Some(controller) {
             let value = read_extent(mut b, p, i, controller, e, suffix, total)?
@@ -90,26 +90,26 @@ priv fn read_steps(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan, t: Type
         }
         for patch in p.patches {
             if patch.ready != i + 1 { continue }
-            checks.push(.Do { expr: check_patch(mut b, s, p, e, patch, src)? })
+            checks.push(.Do { expr: check_patch(mut b, t, p, e, patch, src)? })
         }
         let boundary = i + 1 == p.fields.len() || dynamic(p.fields[i + 1])
         if boundary || checks.len() != 0 {
             let needed = if f.shift != 0 { quote { $at + 1u64 } } else { end }
             steps.push(.Do { expr: quote { require($src, $needed)? } })
         }
-        for check in move checks { steps.push(move check) }
+        steps.append_move(move checks)
     }
     if !implicit_end && p.total is .Some(index) && total is .Some(value) {
-        let pos = e.starts[index]
+        let pos = e.at[index]
         let end = e.end
         steps.push(.Do { expr: quote { verify($pos, $end, $value)? } })
     }
     steps
 }
 
-priv fn readers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema, p: Plan, t: Types, e: Edges) fails { std.meta.Refused } {
+priv fn readers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, p: Plan, t: Types, e: Edges) fails { std.meta.Refused } {
     let raw = std.meta.param(mut b, 0)
-    let steps = read_steps(mut b, s, p, t, e)?
+    let steps = read_steps(mut b, p, t, e)?
     let view = as_view(mut b, p, raw, e)
     let end = e.end
     let tail = slice(mut b, raw, end, quote { $raw.len })

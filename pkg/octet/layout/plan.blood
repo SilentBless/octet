@@ -42,7 +42,7 @@ priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, fixed: u64) -> Option<u
             continue
         }
         if f.limit != std.u64.MAX && f.limit > max { fail invalid(f.name, "limit exceeds field width") }
-        let limit = if f.limit < max { f.limit } else { max }
+        let limit = std.num.min(f.limit, max)
         if f.role is .Total {
             if total is .Some(_) { fail invalid(f.name, "duplicate total length") }
             if fixed > limit { fail invalid(f.name, "fixed fields exceed total length limit") }
@@ -70,13 +70,13 @@ priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty) ->
     let target = std.meta.def_info(s, s.target)
     let .Service { ops, mounts, attrs, .. } = target.shape else { fail invalid("", "declare a service of field getters") }
     if ops.len() == 0 || mounts.len() != 0 { fail invalid("", "expected fields without mounts") }
-    let order = byte_order("", attrs, .Unset, s)?
+    let order: Order = .Unset
     for a in attrs {
-        let path = std.meta.def_info(s, a.by).path
-        if path != "octet.le" && path != "octet.be" { fail invalid("", "only byte order belongs on the layout") }
+        order = byte_order("", order, std.meta.def_info(s, a.by).path, a)?
     }
     let fields = Vec.with_capacity<Field>(ops.len())
-    for i in 0..ops.len() { fields.push(describe(mut b, s, ops, i, order, bytes)?) }
+    let pending: Vec<Calculation> = []
+    for i in 0..ops.len() { fields.push(describe(mut b, s, ops, i, order, bytes, mut pending)?) }
     pack(mut fields)?
     let fixed = 0u64
     let variable: Vec<u64> = []
@@ -85,12 +85,6 @@ priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty) ->
         if dynamic(fields[i]) { variable.push(i) }
     }
     let total = link(mut fields, variable, fixed)?
-    let patches = calculations(s, ops)?
-    for patch in patches {
-        for span in patch.spans {
-            if span.first > 0 && fields[span.first - 1].shift != 0 { fail invalid(fields[patch.index].name, "range starts inside a byte") }
-            if span.past > 0 && fields[span.past - 1].shift != 0 { fail invalid(fields[patch.index].name, "range ends inside a byte") }
-        }
-    }
+    let patches = schedule(fields, move pending)?
     Plan { name: target.name.clone(), fields, fixed, dynamic: variable, total, patches }
 }

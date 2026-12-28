@@ -6,6 +6,22 @@ test "CRC-32 uses only the PNG chunk type and payload" {
     assert octet.crc32(octet.Chunks.borrow(parts)) == 0x1F15C489u32
 }
 
+@derive(octet.Layout)
+@octet.be
+service Checksums {
+    @octet.over(inner, using: octet.crc32) fn outer() -> u32
+    @octet.over(data, using: octet.crc32) fn inner() -> u32
+    fn data() -> [u8; 3]
+}
+
+test "a checksum of a later checksum waits for its dependency in both directions" {
+    let dst = [0u8; 11]
+    let frame = Checksums.write(mut dst, data: b"abc")?
+    assert std.slice.eq(frame.bytes(), b"\x45\xfd\xe4\x6b\x35\x24\x41\xc2abc")
+    dst[4] ^= 1
+    assert (try Checksums.view(dst)) is .Err(.Mismatch { at: 4, .. })
+}
+
 test "RFC 1071 checksum preserves byte parity across empty and odd ranges" {
     let bytes = b"\x00\x01\xf2\x03\xf4\xf5\xf6\xf7"
     for (end, expected) in [(7u64, 0x2304u16), (8u64, 0x220Du16)] {

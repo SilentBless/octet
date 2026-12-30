@@ -12,5 +12,7 @@ pub enum Error {
     InvalidLength { at: u64 }
     UnknownTag { tag: u64 }
     TooDeep
+    Overflow
+    NonCanonical
     Mismatch { at: u64, expected: u64, actual: u64 }
 }

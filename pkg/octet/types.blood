@@ -1,0 +1,7 @@
+namespace octet
+
+/// Three-byte unsigned integer (`0..=0xff_ffff`).
+pub type U24 = u32 where self <= 0xff_ffff
+
+/// Six-byte unsigned integer (`0..=0xffff_ffff_ffff`).
+pub type U48 = u64 where self <= 0xffff_ffff_ffff

@@ -55,21 +55,32 @@ service Location {
     fn column() -> u16
 }
 
-@derive(octet.Layout)
+@derive(octet.Embedded)
 service Step {
     fn location() -> Location.View
     fn instruction() -> Instruction
     fn sequence() -> octet.Uleb128
 }
 
-test "VM step tracks boundaries across fixed layouts, choices and varints" {
-    let dst = [0u8; 12]
-    let written = Step.encode(mut dst, location: .{ line: 42, column: 7 }, instruction: .Push(-2), sequence: 128)?
-    assert written == 11
-    assert std.slice.eq(dst[..written], b"\x2a\x00\x07\x00\x01\xfe\xff\xff\xff\x80\x01")
-    let (step, tail) = Step.read(dst)?
-    assert step.location().column() == 7 && step.instruction() is .Push(-2)
-    assert step.sequence() == 128 && tail.len == 1
+@derive(octet.Layout)
+service Trace {
+    @octet.length_of(first) fn first_len() -> octet.Uleb128
+    fn first() -> Step.View
+    fn second() -> Step.View
+}
+
+test "VM step embeds directly with varints under both prefixed and open boundaries" {
+    let dst = [0u8; 20]
+    let trace = Trace.write(mut dst,
+        first: .{ location: .{ line: 42, column: 7 }, instruction: .Push(-2), sequence: 128 },
+        second: .{ location: .{ line: 43, column: 1 }, instruction: .Add, sequence: 7 })?
+    assert trace.first_len() == 11 && trace.bytes().len == 18
+    assert std.slice.eq(trace.first().bytes(), b"\x2a\x00\x07\x00\x01\xfe\xff\xff\xff\x80\x01")
+    let (decoded, tail) = Trace.read(dst)?
+    assert decoded.first().location().column() == 7 && decoded.first().instruction() is .Push(-2)
+    assert decoded.first().sequence() == 128
+    assert decoded.second().instruction() is .Add && decoded.second().sequence() == 7
+    assert tail.len == 2
 }
 
 @derive(octet.Layout)

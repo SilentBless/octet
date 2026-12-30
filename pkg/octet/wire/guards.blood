@@ -1,0 +1,143 @@
+namespace octet
+
+@inline
+priv fn require(src: [u8], end: u64) fails { Error } {
+    if end > src.len { fail .NeedMore { at: src.len, missing: end - src.len } }
+}
+
+@inline
+priv fn exact(src: [u8], end: u64) fails { Error } {
+    if end != src.len { fail .Trailing { at: end } }
+}
+
+@inline
+priv fn room(dst: [u8], end: u64) fails { Error } {
+    if end > dst.len { fail .NoSpace { required: end } }
+}
+
+@inline
+priv fn verify(at: u64, expected: u64, actual: u64) fails { Error } {
+    if expected != actual { fail .Mismatch { at, expected, actual } }
+}
+
+@inline
+priv fn fit(value: u64, limit: u64) fails { Error } {
+    if value > limit { fail .TooLong { length: value, limit } }
+}
+
+@inline
+priv fn advance(at: u64, length: u64, suffix: u64) -> u64 fails { Error } {
+    if length > std.u64.MAX - at - suffix { fail .InvalidLength { at } }
+    at + length
+}
+
+@inline
+priv fn within_frame(at: u64, end: u64, suffix: u64, total: u64) fails { Error } {
+    if suffix > total || end > total - suffix { fail .InvalidLength { at } }
+}
+
+@inline
+priv fn body_end(at: u64, value: u64, unit: u64, bias: u64, suffix: u64) -> u64 fails { Error } {
+    if value < bias { fail .InvalidLength { at } }
+    let count = value - bias
+    if count > (std.u64.MAX - at - suffix) / unit { fail .InvalidLength { at } }
+    at + count * unit
+}
+
+@inline
+priv fn rest_end(src: [u8], at: u64, suffix: u64) -> u64 fails { Error } {
+    let min = advance(at, 0, suffix)? + suffix
+    require(src, min)?
+    src.len - suffix
+}
+
+@inline
+priv fn units(at: u64, length: u64, unit: u64, bias: u64, limit: u64) -> u64 fails { Error } {
+    if length % unit != 0 { fail .InvalidLength { at } }
+    let n = length / unit
+    if n > std.u64.MAX - bias { fail .InvalidLength { at } }
+    fit(n + bias, limit)?
+    n + bias
+}
+
+@inline
+priv fn put(mut dst: [u8], at: u64, value: [u8]) {
+    let _ = std.slice.copy_bytes(mut dst[at..at + value.len], value)
+}
+
+@inline
+priv fn checked_extent(tail: [u8], at: u64, count: u64, suffix: u64) -> u64 fails { Error } {
+    if count > tail.len { fail .InvalidLength { at } }
+    advance(at, count, suffix)?
+}
+
+@inline
+priv fn buffer_size(start: u64, count: u64) -> u64 fails { Error } {
+    let limit = std.i64.MAX.to_u64()
+    if start > limit || count > limit - start { fail .InvalidLength { at: start } }
+    start + count
+}
+
+@inline
+priv fn unwrap_codec<T>(move res: Result<T, Error>) -> T from {res} fails { Error } {
+    match move res {
+        .Ok(value) => value
+        .Err(error) => fail error
+    }
+}
+
+priv fn grow(mut dst: Vec<u8>, count: u64) -> u64 fails { Error } {
+    let start = dst.len()
+    let end = buffer_size(start, count)?
+    dst.resize_u8(end, 0)
+    start
+}
+
+priv fn output(mut dst: Vec<u8>, start: u64) -> [u8] {
+    let end = dst.len()
+    dst.slice_mut(start, end)
+}
+
+priv fn rollback(mut dst: Vec<u8>, start: u64) {
+    dst.truncate(start)
+}
+
+priv fn capacity(dst: [u8], at: u64, suffix: u64, limit: u64, total: u64) -> u64 fails { Error } {
+    let fixed = advance(at, suffix, 0)?
+    fit(fixed, total)?
+    room(dst, fixed)?
+    let available = std.num.min(dst.len, total) - fixed
+    at + std.num.min(available, limit)
+}
+
+priv fn filled(at: u64, stop: u64, count: u64) -> u64 fails { Error } {
+    if count > stop - at { fail .InvalidLength { at } }
+    at + count
+}
+
+@inline
+priv fn rebase_offset(base: u64, offset: u64) -> u64 {
+    std.u64.saturating_add(base, offset)
+}
+
+priv fn bounded_error(error: Error, start: u64) -> Error {
+    match error {
+        .NeedMore { .. } => .InvalidLength { at: start }
+        .Trailing { at } => .Trailing { at: rebase_offset(start, at) }
+        .InvalidLength { at } => .InvalidLength { at: rebase_offset(start, at) }
+        .Mismatch { at, expected, actual } => .Mismatch { at: rebase_offset(start, at), expected, actual }
+        _ => error
+    }
+}
+
+@inline
+priv fn slice_from(src: [u8], at: u64) -> [u8] from {src} fails { Error } {
+    if at > src.len { fail .InvalidLength { at } }
+    src[at..src.len]
+}
+
+@inline
+priv fn advance_at(rem: u64, tail_len: u64, mut at: u64) fails { Error } {
+    if tail_len >= rem { fail .InvalidLength { at } }
+    at += rem - tail_len
+}

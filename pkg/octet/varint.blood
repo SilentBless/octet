@@ -1,0 +1,112 @@
+namespace octet
+
+@derive(Copy)
+pub struct Uleb128 {
+    priv binding: octet.Binding<u64, u64, Error>,
+}
+
+pub fn Uleb128.decode(src: [u8]) -> Result<(u64, u64), Error> {
+    Uleb128.read(src)
+}
+
+impl Codec<u64, u64, Error> for Uleb128 {
+    fn size(value: u64) -> Result<u64, Error> {
+        .Ok(bind.varint_len(value))
+    }
+
+    fn write(mut dst: [u8], value: u64) -> Result<u64, Error> {
+        let required = bind.varint_len(value)
+        if dst.len() < required { return .Err(.NoSpace { required }) }
+        .Ok(bind.put_u64_varint(mut dst, 0, value))
+    }
+
+    fn read(src: [u8]) -> Result<(u64, u64), Error> {
+        match bind.read_uleb128(src, 0) {
+            .Truncated => .Err(.NeedMore { at: src.len(), missing: 1 }),
+            .Overflow => .Err(.Overflow),
+            .Ok { value, next } => {
+                if next > 1 && src[next - 1] == 0 { return .Err(.NonCanonical) }
+                .Ok((value, next))
+            },
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Sleb128 {
+    priv binding: octet.Binding<i64, i64, Error>,
+}
+
+priv fn sleb_size(value: i64) -> u64 {
+    let significant = (value ^ (value >> 63)).cast_unsigned()
+    // Include the sign bit before rounding up to a group of seven.
+    (71 - significant.leading_zeros()) / 7
+}
+
+pub fn Sleb128.decode(src: [u8]) -> Result<(i64, u64), Error> {
+    Sleb128.read(src)
+}
+
+impl Codec<i64, i64, Error> for Sleb128 {
+    fn size(value: i64) -> Result<u64, Error> {
+        .Ok(sleb_size(value))
+    }
+
+    fn write(mut dst: [u8], value: i64) -> Result<u64, Error> {
+        let required = sleb_size(value)
+        if dst.len() < required { return .Err(.NoSpace { required }) }
+        let rest = value
+        for i in 0..required - 1 {
+            dst[i] = ((rest & 0x7f) | 0x80).to_u8()
+            rest >>= 7
+        }
+        dst[required - 1] = (rest & 0x7f).to_u8()
+        .Ok(required)
+    }
+
+    fn read(src: [u8]) -> Result<(i64, u64), Error> {
+        let bits = 0u64
+        let limit = if src.len() < 10 { src.len() } else { 10 }
+        for i in 0..limit {
+            let byte = src[i]
+            let shift = i * 7
+            // Only the sign bit fits in byte ten. The rest must match it.
+            if i == 9 && byte != 0 && byte != 0x7f { return .Err(.Overflow) }
+            bits |= (byte & 0x7f).to_u64() << shift
+            if byte < 0x80 {
+                if byte & 0x40 != 0 && i < 9 {
+                    bits |= std.u64.MAX << (shift + 7)
+                }
+                let value = bits.cast_signed()
+                let consumed = i + 1
+                if sleb_size(value) != consumed { return .Err(.NonCanonical) }
+                return .Ok((value, consumed))
+            }
+        }
+        .Err(.NeedMore { at: src.len(), missing: 1 })
+    }
+}
+
+@derive(Copy)
+pub struct ZigZag {
+    priv binding: octet.Binding<i64, i64, Error>,
+}
+
+pub fn ZigZag.decode(src: [u8]) -> Result<(i64, u64), Error> {
+    ZigZag.read(src)
+}
+
+impl Codec<i64, i64, Error> for ZigZag {
+    fn size(value: i64) -> Result<u64, Error> {
+        Uleb128.size(bind.zigzag(value))
+    }
+
+    fn write(mut dst: [u8], value: i64) -> Result<u64, Error> {
+        Uleb128.write(mut dst, bind.zigzag(value))
+    }
+
+    fn read(src: [u8]) -> Result<(i64, u64), Error> {
+        let (bits, consumed) = Uleb128.read(src)?
+        .Ok((bind.unzigzag(bits), consumed))
+    }
+}

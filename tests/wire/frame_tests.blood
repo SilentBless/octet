@@ -130,3 +130,84 @@ test "length attributes distinguish field names from numeric options" {
     let decoded = Quota.view(dst)?
     assert std.slice.eq(decoded.limit(), b"512") && std.slice.eq(decoded.unit(), b"MB")
 }
+
+@derive(octet.Layout, octet.Fill)
+service SealedRecord {
+    fn flags() -> u8
+    @octet.rest(limit: 8) fn ciphertext() -> [u8]
+    fn tag() -> [u8; 4]
+}
+
+test "rest slice claims remaining bytes before a fixed trailer and enforces its limit" {
+    assert (try SealedRecord.read(b"\x01abc")) is .Err(.NeedMore { at: 4, missing: 1 })
+    let empty = SealedRecord.view(b"\x01TAG!")?
+    assert empty.flags() == 1 && empty.ciphertext().len == 0 && std.slice.eq(empty.tag(), b"TAG!")
+
+    let dst = [0xffu8; 16]
+    let n = SealedRecord.write_with(mut dst, flags: 9, tag: b"MAC!") { mut body =>
+        assert body.len == 8
+        std.slice.copy_bytes(mut body, b"secret")
+    }?
+    assert n == 11 && dst[11] == 0xff
+    let record = SealedRecord.view(dst[..n])?
+    assert record.flags() == 9 && std.slice.eq(record.ciphertext(), b"secret")
+    assert std.slice.eq(record.tag(), b"MAC!")
+
+    assert (try SealedRecord.view(b"\x01123456789TAG!")) is .Err(.TooLong { length: 9, limit: 8 })
+    assert (try SealedRecord.write(mut dst, flags: 1, ciphertext: b"123456789", tag: b"MAC!"))
+        is .Err(.TooLong { length: 9, limit: 8 })
+}
+
+@derive(octet.Layout)
+@octet.be
+service Entry {
+    @octet.constant(value: 0xaa) fn magic() -> u8
+    @octet.length_of(value) fn length() -> u8
+    fn value() -> [u8]
+}
+
+test "read_at keeps borrowed views and reports bounded errors at their source offsets" {
+    let buf = b"\xaa\x02hi\xaa\x03bye"
+    let at = 0u64
+    let first = Entry.read_at(buf, mut at)?
+    let second = Entry.read_at(buf, mut at)?
+    assert std.slice.eq(first.value(), b"hi") && std.slice.eq(second.value(), b"bye")
+    assert at == 9
+
+    let truncated = b"\xaa\x02hi\xaa\x0ax"
+    at = 0
+    let _ = Entry.read_at(truncated, mut at)?
+    assert (try Entry.read_at(truncated, mut at)) is .Err(.InvalidLength { at: 4 })
+    assert at == 4
+
+    let corrupt = b"\xaa\x02hi\xbb\x00"
+    at = 0
+    let _ = Entry.read_at(corrupt, mut at)?
+    assert (try Entry.read_at(corrupt, mut at)) is .Err(.Mismatch { at: 4, expected: 0xaa, actual: 0xbb })
+    assert at == 4
+
+    at = 10
+    assert (try Entry.read_at(buf, mut at)) is .Err(.InvalidLength { at: 10 })
+    assert at == 10
+}
+
+test "Cursor bounds decoding and byte operations to its input" {
+    let cur = octet.Cursor.new(b"\x05trail!\x80")
+    assert cur.pos() == 0 && cur.remaining() == 8
+    assert std.slice.eq(cur.rest(), b"\x05trail!\x80") && !cur.is_empty()
+    let count = cur.decode(octet.Uleb128.decode)?
+    assert count == 5 && cur.pos() == 1 && cur.remaining() == 7
+    assert std.slice.eq(cur.take(count)?, b"trail")
+    assert std.slice.eq(cur.rest(), b"!\x80")
+    cur.skip(1)?
+    assert cur.pos() == 7 && cur.remaining() == 1
+    assert (try cur.decode(octet.Uleb128.decode)) is .Err(.InvalidLength { at: 7 })
+    assert (try cur.take(2)) is .Err(.InvalidLength { at: 7 })
+    assert (try cur.skip(2)) is .Err(.InvalidLength { at: 7 })
+    for width in [0u64, 2u64] {
+        assert (try cur.decode { _ => .Ok((0u8, width)) }) is .Err(.InvalidLength { at: 7 })
+    }
+    assert cur.pos() == 7
+    cur.skip(1)?
+    assert cur.is_empty() && cur.remaining() == 0 && cur.rest().len == 0
+}

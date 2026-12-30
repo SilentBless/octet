@@ -1,0 +1,73 @@
+namespace octet
+
+priv fn load_word_n(raw: [u8], at: u64, bytes: u64, big: bool) -> u64 {
+    match (bytes, big) {
+        (1, _) => raw[at].to_u64()
+        (2, true) => std.bytes.load_u16_be(raw, at).to_u64()
+        (2, false) => std.bytes.load_u16_le(raw, at).to_u64()
+        (3, true) => std.bytes.load_u24_be(raw, at).to_u64()
+        (3, false) => std.bytes.load_u24_le(raw, at).to_u64()
+        (4, true) => std.bytes.load_u32_be(raw, at).to_u64()
+        (4, false) => std.bytes.load_u32_le(raw, at).to_u64()
+        (8, true) => std.bytes.load_u64_be(raw, at)
+        (8, false) => std.bytes.load_u64_le(raw, at)
+        (_, true) => {
+            let word = 0u64
+            for i in 0..bytes { word = (word << 8) | raw[at + i].to_u64() }
+            word
+        }
+        (_, false) => {
+            let word = 0u64
+            for i in 0..bytes { word |= raw[at + i].to_u64() << (i * 8) }
+            word
+        }
+    }
+}
+
+priv fn store_word_n(mut dst: [u8], at: u64, bytes: u64, big: bool, word: u64) {
+    match (bytes, big) {
+        (1, _) => dst[at] = word.to_u8()
+        (2, true) => std.bytes.store_u16_be_slice(mut dst, at, word.to_u16())
+        (2, false) => std.bytes.store_u16_le_slice(mut dst, at, word.to_u16())
+        (3, true) => {
+            dst[at] = (word >> 16).to_u8()
+            std.bytes.store_u16_be_slice(mut dst, at + 1, word.to_u16())
+        }
+        (3, false) => {
+            std.bytes.store_u16_le_slice(mut dst, at, word.to_u16())
+            dst[at + 2] = (word >> 16).to_u8()
+        }
+        (4, true) => std.bytes.store_u32_be_slice(mut dst, at, word.to_u32())
+        (4, false) => std.bytes.store_u32_le_slice(mut dst, at, word.to_u32())
+        (8, true) => std.bytes.store_u64_be_slice(mut dst, at, word)
+        (8, false) => std.bytes.store_u64_le_slice(mut dst, at, word)
+        (_, true) => {
+            for i in 0..bytes { dst[at + i] = (word >> ((bytes - 1 - i) * 8)).to_u8() }
+        }
+        (_, false) => {
+            for i in 0..bytes { dst[at + i] = (word >> (i * 8)).to_u8() }
+        }
+    }
+}
+
+@inline
+priv fn extract_bits(raw: [u8], at: u64, bytes: u64, big: bool, shift: u64, mask: u64) -> u64 {
+    (load_word_n(raw, at, bytes, big) >> shift) & mask
+}
+
+@inline
+priv fn insert_bits(mut dst: [u8], at: u64, bytes: u64, big: bool, clear: bool, shift: u64, mask: u64, value: u64) {
+    let base = if clear { 0u64 } else { load_word_n(dst, at, bytes, big) }
+    store_word_n(mut dst, at, bytes, big, base | ((value & mask) << shift))
+}
+
+@inline
+priv fn load_u24(raw: [u8], at: u64, big: bool) -> U24 {
+    let word = if big { std.bytes.load_u24_be(raw, at) } else { std.bytes.load_u24_le(raw, at) }
+    U24(word & 0xff_ffff)
+}
+
+@inline
+priv fn load_u48(raw: [u8], at: u64, big: bool) -> U48 {
+    U48(load_word_n(raw, at, 6, big) & 0xffff_ffff_ffff)
+}

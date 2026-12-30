@@ -1,0 +1,377 @@
+namespace octet
+
+@derive(Copy)
+priv enum Order { Unset, Big, Little }
+
+@derive(Copy)
+priv enum Role {
+    Input
+    Constant(u64)
+    Length { target: u64, unit: u64, bias: u64 }
+    Total
+    Computed
+}
+
+@derive(Copy)
+priv enum Shape {
+    Number(std.meta.Scalar)
+    Bytes
+    Body
+    Encoded(Adapter)
+}
+
+@derive(Copy)
+priv enum Sizing {
+    None
+    Controller(u64)
+    Rest
+}
+
+priv struct Field {
+    name: str
+    ty: std.meta.Ty
+    shape: Shape
+    width: u64
+    group_bytes: u64 = 0
+    order: Order = .Unset
+    big: bool = false
+    role: Role = .Input
+    sizing: Sizing = .None
+    limit: u64 = std.u64.MAX
+    validator: Option<std.meta.Def> = .None
+    bits: u64 = 0
+    shift: u64 = 0
+    subword: bool = false
+}
+
+priv struct Plan {
+    name: str
+    fields: Vec<Field>
+    fixed: u64
+    dynamic: Vec<u64>
+    total: Option<u64>
+    patches: Vec<Calculation>
+}
+
+priv fn dynamic(f: Field) -> bool {
+    f.shape is .Body | .Encoded(_)
+}
+
+priv fn byte_order(name: str, current: Order, path: str, attr: std.meta.Attr) -> Order fails { std.meta.Refused } {
+    if !(current is .Unset) || !attr.args.is_empty() { fail invalid(name, "expected one byte order without arguments") }
+    match path {
+        "octet.be" => .Big
+        "octet.le" => .Little
+        _ => fail invalid(name, "only byte order belongs on the layout")
+    }
+}
+
+priv fn flag(a: std.meta.AttrArg) -> bool {
+    a.value is .Bool { value: true }
+}
+
+priv fn length_role(mut f: Field, ops: Vec<std.meta.OpSig>, index: u64,
+                    args: Vec<std.meta.AttrArg>, count: bool) fails { std.meta.Refused } {
+    let target: Option<u64> = .None
+    let unit = 1u64
+    let bias = 0u64
+    for a in args {
+        if flag(a) {
+            if target is .Some(_) { fail invalid(f.name, "expected one field name") }
+            for i in index + 1..ops.len() {
+                if ops[i].sig.name == a.key { target = .Some(i); break }
+            }
+            if target is .None { fail invalid(f.name, "expected a later field named ${a.key}") }
+            continue
+        }
+        let .Int { value } = a.value else { fail invalid(f.name, "expected a field name or integer option") }
+        if value < 0 { fail invalid(f.name, "negative ${a.key}") }
+        if a.key == "limit" { f.limit = value.to_u64() }
+        else if count && a.key == "bias" { bias = value.to_u64() }
+        else if count && a.key == "unit" {
+            if value == 0 { fail invalid(f.name, "element width must be positive") }
+            unit = value.to_u64()
+        } else { fail invalid(f.name, "unknown length option ${a.key}") }
+    }
+    let .Some(i) = target else { fail invalid(f.name, "missing length target") }
+    set_role(mut f, .Length { target: i, unit, bias })?
+}
+
+priv fn set_role(mut field: Field, role: Role) fails { std.meta.Refused } {
+    if !(field.role is .Input) { fail invalid(field.name, "conflicting field roles") }
+    if field.shape is .Number(kind) && unsigned(kind) {
+        field.role = role
+        return
+    }
+    if !(role is .Length { .. }) { fail invalid(field.name, "expected an unsigned integer") }
+    if !(field.shape is .Encoded(a) && a.u64_codec) {
+        fail invalid(field.name, "expected an unsigned integer or u64 codec")
+    }
+    field.role = role
+}
+
+priv fn integer_arg(name: str, args: Vec<std.meta.AttrArg>, key: str) -> u64 fails { std.meta.Refused } {
+    let n = std.meta.attr_int(args, key, -1)?
+    if args.len() != 1 || n < 0 { fail invalid(name, "expected one nonnegative integer argument") }
+    n.to_u64()
+}
+
+priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, index: u64,
+                   default_order: Order, mut patches: Vec<Calculation>) fails { std.meta.Refused } {
+    let order: Order = .Unset
+    for a in ops[index].attrs {
+        let path = std.meta.def_info(s, a.by).path
+        match path {
+            "octet.be" | "octet.le" => {
+                order = byte_order(f.name, order, path, a)?
+            }
+            "octet.bits" => {
+                let bits = integer_arg(f.name, a.args, "width")?
+                if f.subword || !(f.shape is .Number(kind) && unsigned(kind)) {
+                    fail invalid(f.name, "bits requires u8, u16, u32 or u64")
+                }
+                if bits == 0 || bits > 8 * f.width {
+                    fail invalid(f.name, "bit width must be between 1 and the scalar width")
+                }
+                if f.bits != 0 { fail invalid(f.name, "duplicate bits attribute") }
+                f.bits = bits
+            }
+            "octet.rest" => {
+                if !(f.shape is .Body) { fail invalid(f.name, "rest requires a byte slice") }
+                if !(f.sizing is .None) { fail invalid(f.name, "duplicate slice sizing") }
+                if !a.args.is_empty() { f.limit = integer_arg(f.name, a.args, "limit")? }
+                f.sizing = .Rest
+            }
+            "octet.constant" => set_role(mut f, .Constant(integer_arg(f.name, a.args, "value")?))?
+            "octet.length_of" | "octet.count_of" => {
+                length_role(mut f, ops, index, a.args, path == "octet.count_of")?
+            }
+            "octet.total_length" => {
+                if !a.args.is_empty() { f.limit = integer_arg(f.name, a.args, "limit")? }
+                set_role(mut f, .Total)?
+            }
+            "octet.validate" => {
+                let .Some(callback) = std.meta.attr_fn(a.args, "using")? else { fail invalid(f.name, "missing validator") }
+                if a.args.len() != 1 || f.validator is .Some(_) { fail invalid(f.name, "expected one validator") }
+                f.validator = .Some(callback)
+            }
+            "octet.nested" => {
+                if !(f.shape is .Encoded(_)) { fail invalid(f.name, "expected a nested layout or choice") }
+            }
+            "octet.over" | "octet.except" | "octet.before_self" => {
+                set_role(mut f, .Computed)?
+                patches.push(calculation(ops, index, path, a.args)?)
+            }
+            _ => fail invalid(f.name, "unrecognized layout attribute")
+        }
+    }
+    if !(order is .Unset) && (!(f.shape is .Number(_)) || (f.width < 2 && f.bits == 0)) {
+        fail invalid(f.name, "byte order requires a multi-byte scalar or bit field")
+    }
+    if order is .Unset { order = default_order }
+    if f.shape is .Number(_) && f.bits == 0 && f.width > 1 && order is .Unset { fail invalid(f.name, "missing byte order") }
+    if f.subword && order is .Unset { fail invalid(f.name, "missing byte order") }
+    f.order = order
+    f.big = order is .Big
+    if f.validator is .Some(_) && !(f.role is .Input) { fail invalid(f.name, "validate an input, not a derived field") }
+}
+
+priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64,
+                 order: Order, bytes: std.meta.Ty, mut patches: Vec<Calculation>) -> Field fails { std.meta.Refused } {
+    let op = ops[i]
+    let sig = op.sig
+    if sig.params.len() != 0 || sig.fails.len() != 0 || op.symbol is .Some(_) {
+        fail invalid(sig.name, "fields must be infallible zero-argument getters")
+    }
+    if sig.name == "bytes" { fail invalid(sig.name, "bytes is reserved for the complete wire image") }
+    let f = Field { name: sig.name.clone(), ty: bytes, shape: .Body, width: 0 }
+    match std.meta.ty_node(s, sig.return_type) {
+        .Scalar { kind } => {
+            f.width = scalar_width(kind)
+            if f.width == 0 { fail invalid(f.name, "unsupported scalar type") }
+            f.ty = sig.return_type
+            f.shape = .Number(kind)
+        }
+        .Array { elem, len } => {
+            if len == 0 || !(std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }) { fail invalid(f.name, "expected a nonempty byte array") }
+            f.shape = .Bytes
+            f.width = len.to_u64()
+        }
+        .Slice { elem } => {
+            if !(std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }) { fail invalid(f.name, "expected a byte slice") }
+        }
+        .Named { def, args } => {
+            let path = std.meta.def_info(s, def).path
+            if args.is_empty() && path == "octet.U24" {
+                f.ty = std.meta.push_ty(mut b, .Scalar { kind: .U32 })
+                f.shape = .Number(.U32)
+                f.width = 3
+                f.group_bytes = 3
+                f.bits = 24
+                f.subword = true
+            } else if args.is_empty() && path == "octet.U48" {
+                f.ty = std.meta.u64_ty(mut b)
+                f.shape = .Number(.U64)
+                f.width = 6
+                f.group_bytes = 6
+                f.bits = 48
+                f.subword = true
+            } else {
+                let a = adapter(mut b, s, ops, i, def)?
+                f.shape = .Encoded(a)
+                f.ty = a.output
+            }
+        }
+        _ => fail invalid(f.name, "unsupported field type")
+    }
+    attributes(mut f, s, ops, i, order, mut patches)?
+    if f.shape is .Encoded(_) && f.validator is .Some(_) { fail invalid(f.name, "validate encoded values inside their codec") }
+    f
+}
+
+priv fn pack(mut fields: Vec<Field>) fails { std.meta.Refused } {
+    let group_start = 0u64
+    let group_bits = 0u64
+    let group_order: Order = .Unset
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.bits == 0 || f.subword {
+            if group_bits != 0 { fail invalid(f.name, "incomplete bit group") }
+            if f.subword && f.role is .Computed { fail invalid(f.name, "checksum requires a whole scalar") }
+            continue
+        }
+        if f.role is .Computed { fail invalid(f.name, "checksum requires a whole scalar") }
+        if group_bits == 0 {
+            group_start = i
+            group_order = f.order
+        } else if !(f.order is .Unset) && !(group_order is .Unset) && f.big != (group_order is .Big) {
+            fail invalid(f.name, "conflicting byte order in bit group")
+        } else if group_order is .Unset {
+            group_order = f.order
+        }
+        group_bits += f.bits
+        if group_bits > 64 { fail invalid(f.name, "bit group exceeds 64 bits") }
+        if group_bits % 8 != 0 { continue }
+        let group_bytes = group_bits / 8
+        if group_bytes > 1 && group_order is .Unset {
+            fail invalid(fields[group_start].name, "missing byte order")
+        }
+        let big = group_order is .Big
+        let rem = group_bits
+        for k in group_start..=i {
+            rem -= fields[k].bits
+            fields[k].shift = rem
+            fields[k].group_bytes = group_bytes
+            fields[k].big = big
+            fields[k].width = if k == i { group_bytes } else { 0 }
+        }
+        group_bits = 0
+    }
+    if group_bits != 0 { fail invalid("", "incomplete final bit group") }
+}
+
+priv fn max_value(f: Field) -> u64 {
+    if f.shape is .Encoded(_) { return std.u64.MAX }
+    let bits = if f.bits != 0 { f.bits } else { 8 * f.width }
+    if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+}
+
+priv fn is_varint(f: Field) -> bool {
+    f.shape is .Encoded(a) && a.builtin_varint
+}
+
+priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, minimum: u64) -> Option<u64> fails { std.meta.Refused } {
+    let total: Option<u64> = .None
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.role is .Input || f.role is .Computed { continue }
+        let max = max_value(f)
+        if f.role is .Constant(value) {
+            if value > max { fail invalid(f.name, "constant exceeds field width") }
+            continue
+        }
+        if f.limit != std.u64.MAX && f.limit > max { fail invalid(f.name, "limit exceeds field width") }
+        let limit = std.num.min(f.limit, max)
+        if f.role is .Total {
+            if total is .Some(_) { fail invalid(f.name, "duplicate total length") }
+            if minimum > limit { fail invalid(f.name, "minimum frame size exceeds total length limit") }
+            total = .Some(i)
+        }
+        if f.role is .Length { target, bias, unit } {
+            if bias > limit { fail invalid(f.name, "count bias exceeds field limit") }
+            if !(fields[target].sizing is .None) { fail invalid(f.name, "duplicate length controller") }
+            if !dynamic(fields[target]) { fail invalid(f.name, "expected a variable-length target") }
+            if is_varint(fields[target]) && (bias == limit || unit > 10) {
+                fail invalid(f.name, "varints require between one and ten wire bytes")
+            }
+            if dynamic(f) && !(fields[target].role is .Input) {
+                fail invalid(f.name, "a variable prefix must measure an input field")
+            }
+            fields[target].sizing = .Controller(i)
+        }
+        fields[i].limit = limit
+    }
+    for i in variable {
+        if fields[i].sizing is .Rest {
+            if total is .Some(_) { fail invalid(fields[i].name, "rest conflicts with total_length") }
+            if i != variable[variable.len() - 1] { fail invalid(fields[i].name, "rest must be the last variable field") }
+            continue
+        }
+        if fields[i].shape is .Encoded(_) { continue }
+        if fields[i].sizing is .Controller(_) { continue }
+        let .Some(index) = total else { fail invalid(fields[i].name, "byte slice has no length") }
+        if index >= i || i != variable[variable.len() - 1] { fail invalid(fields[i].name, "ambiguous body length") }
+        fields[i].sizing = .Controller(index)
+    }
+    total
+}
+
+priv fn only_octet_error(s: std.meta.Schema, fn_def: std.meta.Def) -> bool {
+    let .Fn { sig, .. } = std.meta.def_info(s, fn_def).shape else { return false }
+    for err in sig.fails {
+        if std.meta.def_info(s, err).path != "octet.Error" { return false }
+    }
+    true
+}
+
+priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty, embedded: bool) -> Plan fails { std.meta.Refused } {
+    let target = std.meta.def_info(s, s.target)
+    let .Service { ops, mounts, attrs, .. } = target.shape else { fail invalid("", "declare a service of field getters") }
+    if ops.len() == 0 || mounts.len() != 0 { fail invalid("", "expected fields without mounts") }
+    let order: Order = .Unset
+    for a in attrs {
+        order = byte_order("", order, std.meta.def_info(s, a.by).path, a)?
+    }
+    let fields = Vec.with_capacity<Field>(ops.len())
+    let pending: Vec<Calculation> = []
+    for i in 0..ops.len() { fields.push(describe(mut b, s, ops, i, order, bytes, mut pending)?) }
+    pack(mut fields)?
+    let fixed = 0u64
+    let varints = 0u64
+    let variable: Vec<u64> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        fixed += f.width
+        if embedded {
+            if f.shape is .Encoded(a) && a.adds_external_errors {
+                fail invalid(f.name, "this codec adds errors beyond octet.Error; use octet.Layout and bind @octet.nested on the parent field")
+            }
+            if f.validator is .Some(cb) && !only_octet_error(s, cb) {
+                fail invalid(f.name, "this validator adds errors beyond octet.Error; use octet.Layout and bind @octet.nested on the parent field")
+            }
+        }
+        if !dynamic(f) { continue }
+        if is_varint(f) { varints += 1 }
+        variable.push(i)
+    }
+    let total = link(mut fields, variable, fixed + varints)?
+    if embedded {
+        for patch in pending {
+            if patch.fallible && !only_octet_error(s, patch.callback) {
+                fail invalid(fields[patch.index].name, "this callback adds errors beyond octet.Error; use octet.Layout and bind @octet.nested on the parent field")
+            }
+        }
+    }
+    let patches = schedule(fields, move pending)?
+    Plan { name: target.name.clone(), fields, fixed, dynamic: variable, total, patches }
+}

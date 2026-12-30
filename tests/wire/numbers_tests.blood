@@ -31,6 +31,34 @@ test "mixed endian scalar getters decode the packed wire image" {
     assert numbers.scale() == 1.5f64
 }
 
+@derive(octet.Layout)
+@octet.be
+service Subwords {
+    fn be24() -> octet.U24
+    @octet.le fn le24() -> octet.U24
+    fn be48() -> octet.U48
+    @octet.le fn le48() -> octet.U48
+}
+
+test "U24 and U48 fields round-trip in both byte orders and reject overflow before writing" {
+    let dst = [0xffu8; 19]
+    let written = Subwords.write(mut dst,
+        be24: 0x010203, le24: 0xaabbcc,
+        be48: 0x0102_0304_0506, le48: 0xa1b2_c3d4_e5f6)?
+    assert std.slice.eq(written.bytes(), b"\x01\x02\x03\xcc\xbb\xaa\x01\x02\x03\x04\x05\x06\xf6\xe5\xd4\xc3\xb2\xa1")
+    let decoded = Subwords.view(written.bytes())?
+    assert decoded.be24() == 0x010203 && decoded.le24() == 0xaabbcc
+    assert decoded.be48() == 0x0102_0304_0506 && decoded.le48() == 0xa1b2_c3d4_e5f6
+    assert dst[18] == 0xff
+
+    let guard = [0xaau8; 18]
+    assert (try Subwords.write(mut guard, be24: 0x100_0000, le24: 0, be48: 0, le48: 0))
+        is .Err(.TooLong { length: 0x100_0000, limit: 0xff_ffff })
+    assert (try Subwords.write(mut guard, be24: 0, le24: 0, be48: 0x1_0000_0000_0000, le48: 0))
+        is .Err(.TooLong { length: 0x1_0000_0000_0000, limit: 0xffff_ffff_ffff })
+    assert std.slice.eq(guard, [0xaau8; 18])
+}
+
 test "mixed endian scalar writes match the wire image without touching the tail" {
     let dst = [255u8; 43]
     let numbers = Numbers.write(mut dst,

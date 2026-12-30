@@ -145,3 +145,57 @@ test "Prefix traversal refuses a decoder that stalls or steps past the end" {
         assert result is .Err(.InvalidLength { at: 0 })
     }
 }
+
+@derive(Copy, octet.Choice)
+@octet.Choice(be, framed, tag_bytes: 2)
+enum WideFramed {
+    @octet.Choice(tag: 0x002b) Ping([u8; 8])
+    @octet.Choice(tag: 0x0033) Limit(octet.U24)
+    @octet.Choice(unknown) Unknown(u16, [u8])
+}
+
+@derive(Copy, octet.Choice)
+@octet.Choice(le, tag_bytes: 4)
+enum WideUnframed {
+    @octet.Choice(tag: 0x1122_3344) Stamp(octet.U48, [u8; 2])
+}
+
+test "Choice supports multi-byte tags, fixed byte arrays and U24/U48 payloads" {
+    let dst = [0u8; 24]
+    let n1 = WideFramed.write(mut dst, .Ping(b"01234567"))?
+    let n2 = WideFramed.write(mut dst[n1..], .Limit(0x123456))?
+    let n3 = WideFramed.write(mut dst[n1 + n2..], .Unknown(0xfeed, b"xy"))?
+    assert n1 == 11 && n2 == 6 && n3 == 5
+    assert std.slice.eq(dst[..22], b"\x00\x2b\x0801234567\x00\x33\x03\x12\x34\x56\xfe\xed\x02xy")
+
+    let (first, rest1) = WideFramed.read(dst[..22])?
+    let .Ping(cookie) = first else { assert false; return }
+    assert std.slice.eq(cookie, b"01234567")
+    let (second, rest2) = WideFramed.read(rest1)?
+    assert second is .Limit(v) && v == 0x123456
+    let third = WideFramed.view(rest2)?
+    let .Unknown(tag, body) = third else { assert false; return }
+    assert tag == 0xfeed && std.slice.eq(body, b"xy")
+
+    let at = 0u64
+    let first_at = WideFramed.read_at(dst[..22], mut at)?
+    let second_at = WideFramed.read_at(dst[..22], mut at)?
+    let third_at = WideFramed.read_at(dst[..22], mut at)?
+    let .Ping(cookie_at) = first_at else { assert false; return }
+    assert std.slice.eq(cookie_at, b"01234567")
+    assert second_at is .Limit(v) && v == 0x123456
+    let .Unknown(tag_at, body_at) = third_at else { assert false; return }
+    assert tag_at == 0xfeed && std.slice.eq(body_at, b"xy") && at == 22
+
+    at = 17
+    assert (try WideFramed.read_at(dst[..21], mut at)) is .Err(.InvalidLength { at: 17 })
+    assert at == 17
+    assert (try WideFramed.write(mut dst, .Unknown(0x002b, b"01234567"))) is .Err(.UnknownTag { tag: 0x002b })
+
+    let unframed = [0u8; 12]
+    assert WideUnframed.write(mut unframed, .Stamp(0x0102_0304_0506, b"ok"))? == 12
+    assert std.slice.eq(unframed, b"\x44\x33\x22\x11\x06\x05\x04\x03\x02\x01ok")
+    let .Stamp(ts, marker) = WideUnframed.view(unframed)?
+    assert ts == 0x0102_0304_0506 && std.slice.eq(marker, b"ok")
+    assert (try WideUnframed.read(b"\x99\x00\x00\x00")) is .Err(.UnknownTag { tag: 0x99 })
+}

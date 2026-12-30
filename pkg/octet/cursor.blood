@@ -1,0 +1,54 @@
+namespace octet
+
+/// Steps through an already-delimited byte slice, rebasing offsets to its start
+/// and turning inner `Error.NeedMore` into `Error.InvalidLength`.
+@derive(Copy)
+pub struct Cursor {
+    priv bytes: [u8]
+    priv offset: u64
+}
+
+pub fn Cursor.new(bytes: [u8]) -> Cursor from {bytes} {
+    Cursor { bytes, offset: 0 }
+}
+
+pub fn Cursor.is_empty(c: Cursor) -> bool {
+    c.offset >= c.bytes.len
+}
+
+pub fn Cursor.pos(c: Cursor) -> u64 {
+    c.offset
+}
+
+pub fn Cursor.remaining(c: Cursor) -> u64 {
+    c.bytes.len - c.offset
+}
+
+pub fn Cursor.rest(c: Cursor) -> [u8] from {c} {
+    c.bytes[c.offset..]
+}
+
+pub fn Cursor.take(mut c: Cursor, count: u64) -> [u8] from {c} fails { Error } {
+    if count > c.remaining() { fail .InvalidLength { at: c.offset } }
+    let start = c.offset
+    c.offset = start + count
+    c.bytes[start..c.offset]
+}
+
+pub fn Cursor.skip(mut c: Cursor, count: u64) fails { Error } {
+    if count > c.remaining() { fail .InvalidLength { at: c.offset } }
+    c.offset += count
+}
+
+pub fn Cursor.decode<T>(mut c: Cursor, step: ([u8]) -> Result<(T, u64), Error> from {step} fails E) -> T from {step} fails { Error, E } {
+    let start = c.offset
+    let rem = c.bytes.len - start
+    let (value, width) = match step(c.bytes[start..])? {
+        .Ok(pair) => pair
+        .Err(error) => fail bounded_error(error, start)
+    }
+    if width == 0 || width > rem { fail .InvalidLength { at: start } }
+    c.offset = start + width
+    value
+}
+

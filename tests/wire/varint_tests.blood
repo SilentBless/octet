@@ -1,6 +1,6 @@
 namespace wire.varint
 
-priv fn check_wire<T: Eq, C: octet.Codec<T, T, octet.VarintError>>(value: T, wire: [u8]) fails { octet.VarintError } {
+priv fn check_wire<T: Eq, C: octet.Codec<T, T, octet.Error>>(value: T, wire: [u8]) fails { octet.Error } {
     let dst = [255u8; 11]
     assert octet.Codec.size<C>(value)? == wire.len()
     assert octet.Codec.write<C>(mut dst, value)? == wire.len()
@@ -10,7 +10,7 @@ priv fn check_wire<T: Eq, C: octet.Codec<T, T, octet.VarintError>>(value: T, wir
     assert decoded == value && consumed == wire.len()
 }
 
-priv fn check_short<T, C: octet.Codec<T, T, octet.VarintError>>(value: T, required: u64) {
+priv fn check_short<T, C: octet.Codec<T, T, octet.Error>>(value: T, required: u64) {
     let dst = [0xadu8; 10]
     let .Err(.NoSpace { required: actual }) = octet.Codec.write<C>(mut dst[..required - 1], value) else {
         assert false
@@ -56,9 +56,12 @@ test "varint writes reject short destinations without modifying any byte" {
 test "varint reads distinguish truncated, noncanonical and overflowing wire forms" {
     let continued = b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"
     for i in 0..10 {
-        assert octet.Uleb128.read(continued[..i]) is .Err(.Truncated)
-        assert octet.Sleb128.read(continued[..i]) is .Err(.Truncated)
+        let .Err(.NeedMore { at: u_at, missing: u_rem }) = octet.Uleb128.read(continued[..i]) else { assert false; return }
+        let .Err(.NeedMore { at: s_at, missing: s_rem }) = octet.Sleb128.read(continued[..i]) else { assert false; return }
+        assert u_at == i && u_rem == 1 && s_at == i && s_rem == 1
     }
+    assert octet.Uleb128.read(continued[..10]) is .Err(.Overflow)
+    assert octet.Sleb128.read(continued[..10]) is .Err(.Overflow)
     assert octet.Uleb128.read(continued) is .Err(.Overflow)
     assert octet.Sleb128.read(continued) is .Err(.Overflow)
     assert octet.ZigZag.read(continued) is .Err(.Overflow)
@@ -83,11 +86,8 @@ service Record {
 }
 
 test "a codec cannot use the terminator or next record to complete a varint" {
-    let _ = Record.read(b"\x03\x80\x00\x04\x01x\x00") catch {
-        octet.VarintError.Truncated => return
-        _ => ?
-    }
-    assert false
+    assert (try Record.read(b"\x03\x80\x00\x04\x01x\x00")) is .Err(.InvalidLength { at: 1 })
+    assert (try Record.read(b"\x04\x80")) is .Err(.NeedMore { at: 1, missing: 1 })
 }
 
 test "in-place fill reserves the variable prefix and trailer under the total limit" {
@@ -122,9 +122,69 @@ test "protobuf bytes retain the next field when the length prefix grows" {
 }
 
 test "protobuf rejects an oversized length before waiting for the payload" {
-    let _ = BytesValue.read(b"\x0a\x81\x80\x01") catch {
-        octet.Error.TooLong { length: 16385, limit: 16384 } => return
-        _ => ?
+    assert (try BytesValue.read(b"\x0a\x81\x80\x01")) is .Err(.TooLong { length: 16385, limit: 16384 })
+}
+
+// Two-bit MSB length-prefixed 62-bit integer (1, 2, 4 or 8 big-endian bytes).
+@derive(Copy)
+struct PrefixVarint {
+    priv binding: octet.Binding<u64, u64, octet.Error>,
+}
+
+priv const PREFIX_VARINT_MAX: u64 = 0x3fff_ffff_ffff_ffff
+
+impl octet.Codec<u64, u64, octet.Error> for PrefixVarint {
+    fn size(value: u64) -> Result<u64, octet.Error> {
+        if value <= 63 { return .Ok(1) }
+        if value <= 16383 { return .Ok(2) }
+        if value <= 1073741823 { return .Ok(4) }
+        if value <= PREFIX_VARINT_MAX { return .Ok(8) }
+        .Err(.Overflow)
     }
-    assert false
+
+    fn write(mut dst: [u8], value: u64) -> Result<u64, octet.Error> {
+        let width = PrefixVarint.size(value)?
+        if dst.len < width { return .Err(.NoSpace { required: width }) }
+        match width {
+            1 => dst[0] = value.to_u8()
+            2 => std.bytes.store_u16_be_slice(mut dst, 0, (value | 0x4000).to_u16())
+            4 => std.bytes.store_u32_be_slice(mut dst, 0, (value | 0x8000_0000).to_u32())
+            _ => std.bytes.store_u64_be_slice(mut dst, 0, value | 0xc000_0000_0000_0000)
+        }
+        .Ok(width)
+    }
+
+    fn read(src: [u8]) -> Result<(u64, u64), octet.Error> {
+        if src.len == 0 { return .Err(.NeedMore { at: 0, missing: 1 }) }
+        let width = 1u64 << (src[0] >> 6).to_u64()
+        if src.len < width { return .Err(.NeedMore { at: src.len, missing: width - src.len }) }
+        let value = match width {
+            1 => (src[0] & 0x3f).to_u64()
+            2 => (std.bytes.load_u16_be(src, 0) & 0x3fff).to_u64()
+            4 => (std.bytes.load_u32_be(src, 0) & 0x3fff_ffff).to_u64()
+            _ => std.bytes.load_u64_be(src, 0) & PREFIX_VARINT_MAX
+        }
+        .Ok((value, width))
+    }
+}
+
+@derive(octet.Embedded)
+service CustomPrefixed {
+    fn id() -> PrefixVarint
+    @octet.length_of(payload, limit: 1024) fn length() -> PrefixVarint
+    fn payload() -> [u8]
+}
+
+test "custom u64 codecs drive length_of in Embedded layouts and accept non-minimal wire prefixes" {
+    // Non-minimal 2-byte length (0x4003 == 3) followed by a trailing byte 0xfe.
+    let (non_minimal, tail) = CustomPrefixed.read(b"\x04\x40\x03abc\xfe")?
+    assert non_minimal.id() == 4 && non_minimal.length() == 3
+    assert std.slice.eq(non_minimal.payload(), b"abc") && std.slice.eq(tail, b"\xfe")
+
+    // Writing emits the canonical 1-byte length while preserving View getters.
+    let dst = [0xffu8; 8]
+    let written = CustomPrefixed.write(mut dst, id: 70, payload: b"abc")?
+    assert std.slice.eq(written.bytes(), b"\x40\x46\x03abc")
+    assert written.id() == 70 && written.length() == 3 && dst[6] == 0xff
+    assert (try CustomPrefixed.read(b"\x04\x44\x01")) is .Err(.TooLong { length: 1025, limit: 1024 })
 }

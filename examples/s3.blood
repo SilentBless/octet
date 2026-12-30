@@ -30,11 +30,11 @@ enum SelectError { InvalidHeaders, ServiceError, UnexpectedEnd, UnknownEvent }
 enum Event { Records, Metadata, End }
 
 priv fn event_type(headers: [u8]) -> Event fails { octet.Error, std.Malformed, SelectError } {
-    let rest = headers
+    let at = 0u64
     let is_event = false
     let event: Option<Event> = .None
-    while rest.len > 0 {
-        let (header, tail) = StringHeader.read(rest)?
+    while at < headers.len {
+        let header = StringHeader.read_at(headers, mut at)?
         let name = std.text.from_utf8_slice(header.name())?
         let value = std.text.from_utf8_slice(header.value())?
         if name == "" || value == "" { fail .InvalidHeaders }
@@ -53,10 +53,10 @@ priv fn event_type(headers: [u8]) -> Event fails { octet.Error, std.Malformed, S
                 _ => fail .UnknownEvent
             })
         }
-        rest = tail
     }
+    let .Some(kind) = event else { fail .InvalidHeaders }
     if !is_event { fail .InvalidHeaders }
-    match event { .Some(e) => e, .None => fail .InvalidHeaders }
+    kind
 }
 
 pub fn main() fails { std.sys.IoError, std.Malformed, octet.Error, SelectError } {

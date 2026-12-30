@@ -1,0 +1,250 @@
+namespace octet
+
+@derive(Copy)
+priv enum Mode { Size, Write, Fill(u64) }
+
+priv fn write_arg(mut b: std.meta.Builder, values: std.meta.Expr, f: Field, i: u64) -> std.meta.Expr {
+    if f.role is .Length { .. } { return std.meta.local(mut b, "length${i}") }
+    std.meta.field_expr(mut b, values, f.name)
+}
+
+priv fn wire_width(mut b: std.meta.Builder, f: Field, arg: std.meta.Expr) -> std.meta.Expr {
+    if f.shape is .Encoded(a) { return codec_call(mut b, a, "size", [std.meta.read_arg(arg)]) }
+    quote { $arg.len }
+}
+
+priv fn length_value(mut b: std.meta.Builder, at: std.meta.Expr, width: std.meta.Expr,
+                     unit: u64, bias: u64, limit: u64) -> std.meta.Expr {
+    let scale = std.meta.u64_lit(mut b, unit)
+    let base = std.meta.u64_lit(mut b, bias)
+    let bound = std.meta.u64_lit(mut b, limit)
+    quote { units($at, $width, $scale, $base, $bound)? }
+}
+
+priv fn preflight(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, values: std.meta.Expr, mode: Mode) -> Vec<std.meta.Step> {
+    let steps: Vec<std.meta.Step> = []
+    let suffix = p.fixed
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        suffix -= f.width
+        let at = e.at[i]
+        if f.role is .Length { target, unit, bias } && dynamic(f) {
+            // A variable prefix needs the payload size before its own end is known.
+            let body = p.fields[target]
+            let arg = std.meta.field_expr(mut b, values, body.name)
+            let width = wire_width(mut b, body, arg)
+            steps.push(.Let { name: "width${target}", ty: t.size, value: width })
+            let bytes = std.meta.local(mut b, "width${target}")
+            let value = length_value(mut b, at, bytes, unit, bias, f.limit)
+            steps.push(.Let { name: "length${i}", ty: t.size, value })
+        } else if !(f.role is .Input) { continue }
+        if mode is .Fill(index) && i == index {
+            fill_body(mut b, mut steps, p, t, e, i, suffix)
+            continue
+        }
+        let arg = write_arg(mut b, values, f, i)
+        if f.shape is .Bytes {
+            let width = std.meta.u64_lit(mut b, f.width)
+            steps.push(.Do { expr: quote { verify($at, $width, $arg.len)? } })
+        }
+        if f.bits != 0 && f.shape is .Number(kind) && f.bits < 8 * scalar_width(kind) {
+            let mask = std.meta.u64_lit(mut b, max_value(f))
+            let wide = widen(mut b, kind, arg)
+            steps.push(.Do { expr: quote { fit($wide, $mask)? } })
+        }
+        if f.sizing is .Rest && f.limit < std.u64.MAX {
+            let limit = std.meta.u64_lit(mut b, f.limit)
+            steps.push(.Do { expr: quote { fit($arg.len, $limit)? } })
+        }
+        if dynamic(f) {
+            let tail = std.meta.u64_lit(mut b, suffix)
+            let width = if f.sizing is .Controller(c) && dynamic(p.fields[c]) {
+                std.meta.local(mut b, "width${i}")
+            } else { wire_width(mut b, f, arg) }
+            let value = quote { advance($at, $width, $tail)? }
+            steps.push(.Let { name: "end${i}", ty: t.size, value })
+        }
+        if !(mode is .Size) && f.validator is .Some(cb) { steps.push(.Do { expr: validator(mut b, cb, arg) }) }
+    }
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        if f.role is .Length { target, unit, bias } && !dynamic(f) {
+            let start = e.at[target]
+            let end = e.at[target + 1]
+            let value = length_value(mut b, start, quote { $end - $start }, unit, bias, f.limit)
+            if mode is .Size { steps.push(.Do { expr: value }) }
+            else { steps.push(.Let { name: "length${i}", ty: t.size, value }) }
+        }
+        if f.role is .Total {
+            let limit = std.meta.u64_lit(mut b, f.limit)
+            let end = e.end
+            steps.push(.Do { expr: quote { fit($end, $limit)? } })
+        }
+    }
+    steps
+}
+
+priv fn stores(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges, dst: std.meta.Expr, values: std.meta.Expr, mode: Mode) -> Vec<std.meta.Step> fails { std.meta.Refused } {
+    let steps: Vec<std.meta.Step> = []
+    for i in 0..p.fields.len() {
+        if mode is .Fill(index) && i == index { continue }
+        let f = p.fields[i]
+        let at = e.at[i]
+        let .Number(kind) = f.shape else {
+            let arg = write_arg(mut b, values, f, i)
+            if f.shape is .Encoded(a) {
+                encode(mut b, mut steps, a, dst, arg, at, e.at[i + 1])
+            } else {
+                steps.push(.Do { expr: quote { put(mut $dst, $at, $arg) } })
+            }
+            continue
+        }
+        if f.bits == 0 {
+            let value = match f.role {
+                .Input => std.meta.field_expr(mut b, values, f.name)
+                .Constant(n) => narrow(mut b, kind, std.meta.u64_lit(mut b, n))
+                .Length { .. } => narrow(mut b, kind, std.meta.local(mut b, "length${i}"))
+                .Total => narrow(mut b, kind, e.end)
+                .Computed => continue
+            }
+            steps.push(.Do { expr: store_scalar(mut b, kind, f.big, dst, at, value) })
+        } else {
+            let wide = match f.role {
+                .Input => widen(mut b, kind, std.meta.field_expr(mut b, values, f.name))
+                .Constant(n) => std.meta.u64_lit(mut b, n)
+                .Length { .. } => std.meta.local(mut b, "length${i}")
+                .Total => e.end
+                .Computed => continue
+            }
+            let bytes = std.meta.u64_lit(mut b, f.group_bytes)
+            let big = if f.big { quote { true } } else { quote { false } }
+            let clear = if f.shift + f.bits == 8 * f.group_bytes { quote { true } } else { quote { false } }
+            let shift = std.meta.u64_lit(mut b, f.shift)
+            let mask = std.meta.u64_lit(mut b, max_value(f))
+            steps.push(.Do { expr: quote { insert_bits(mut $dst, $at, $bytes, $big, $clear, $shift, $mask, $wide) } })
+        }
+    }
+    for patch in p.patches {
+        let i = patch.index
+        let f = p.fields[i]
+        let .Number(kind) = f.shape else { fail invalid(f.name, "non-numeric checksum") }
+        let sum = calculate(mut b, patch, dst, e, t.bytes)
+        steps.push(.Let { name: "sum${i}", ty: f.ty, value: sum })
+        let value = std.meta.local(mut b, "sum${i}")
+        steps.push(.Do { expr: store_scalar(mut b, kind, f.big, dst, e.at[i], value) })
+    }
+    steps
+}
+
+priv fn append_writer(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema,
+                      p: Plan, t: Types, e: Edges, steps: Vec<std.meta.Step>) fails { std.meta.Refused } {
+    let vector = std.meta.declared_use(s, "std.Vec")?
+    let ty = std.meta.push_ty(mut b, .Named { def: vector, args: [t.byte] })
+    let dst = std.meta.param(mut b, 0)
+    let values = std.meta.param(mut b, 1)
+    let start = std.meta.local(mut b, "start")
+    let span = std.meta.local(mut b, "span")
+    let end = e.end
+    let writes = stores(mut b, p, t, e, span, values, .Write)?
+    let body = std.meta.seq(mut b, writes, end)
+    body = std.meta.let_expr(mut b, "span", t.bytes, quote { output(mut $dst, $start) }, body)
+    body = std.meta.push_expr(mut b, .Errdefer { action: quote { rollback(mut $dst, $start) }, body })
+    body = std.meta.let_expr(mut b, "start", t.size, quote { grow(mut $dst, $end)? }, body)
+    let args: Vec<std.meta.ParamSig> = [param("dst", ty, .Inout), param("fields", t.input, .Read)]
+    items.push(method("${p.name}.append", move args, t.size, std.meta.seq(mut b, steps, body)))
+}
+
+priv fn has_post_write_decode(p: Plan) -> bool {
+    for i in p.dynamic {
+        if p.fields[i].shape is .Encoded(a) && !a.builtin_varint { return true }
+    }
+    false
+}
+
+priv fn writers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema, p: Plan, t: Types, e: Edges) fails { std.meta.Refused } {
+    let dst = std.meta.param(mut b, 0)
+    let values = std.meta.param(mut b, 1)
+    let end = e.end
+    let sizing = preflight(mut b, p, t, e, dst, .Size)
+    let size = std.meta.seq(mut b, sizing, quote { buffer_size(0u64, $end)? })
+    items.push(method("${p.name}.size", [param("fields", t.input, .Read)], t.size, size))
+    let steps = preflight(mut b, p, t, e, values, .Write)
+    append_writer(mut b, mut items, s, p, t, e, steps)?
+    steps.push(.Do { expr: quote { room($dst, $end)? } })
+    let writes = stores(mut b, p, t, e, dst, values, .Write)?
+    if !has_post_write_decode(p) {
+        let result = as_view(mut b, p, t, dst, e, .Some(values))
+        let body = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, result))
+        let write_def = std.meta.emitted_def(items.len())
+        items.push(method("${p.name}.write", [param("dst", t.bytes, .Inout), param("fields", t.input, .Read)], t.view, body))
+        let call = std.meta.fn_call(mut b, write_def, [std.meta.inout_arg(dst), std.meta.read_arg(values)])
+        let span = std.meta.field_expr(mut b, quote { $call? }, "raw")
+        items.push(method("${p.name}.encode", [param("dst", t.bytes, .Inout), param("fields", t.input, .Read)], t.size, quote { $span.len }))
+        return
+    }
+    let encoded = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, end))
+    items.push(method("${p.name}.encode", [param("dst", t.bytes, .Inout), param("fields", t.input, .Read)], t.size, encoded))
+    for i in p.dynamic {
+        let .Encoded(a) = p.fields[i].shape else { continue }
+        if a.builtin_varint { continue }
+        decode_exact(mut b, mut writes, t, a, dst, e, i)
+    }
+    let result = as_view(mut b, p, t, dst, e, .Some(values))
+    let body = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, result))
+    items.push(method("${p.name}.write", [param("dst", t.bytes, .Inout), param("fields", t.input, .Read)], t.view, body))
+}
+
+priv fn fill_limit(p: Plan, index: u64) -> u64 {
+    match p.fields[index].sizing {
+        .Controller(controller) => {
+            let field = p.fields[controller]
+            let .Length { unit, bias, .. } = field.role else { return std.u64.MAX }
+            std.u64.saturating_mul(field.limit - bias, unit)
+        }
+        .Rest => p.fields[index].limit
+        .None => std.u64.MAX
+    }
+}
+
+priv fn fill_body(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, p: Plan, t: Types, e: Edges, i: u64, suffix: u64) {
+    let dst = std.meta.param(mut b, 0)
+    let at = e.at[i]
+    let tail = std.meta.u64_lit(mut b, suffix)
+    let limit = std.meta.u64_lit(mut b, fill_limit(p, i))
+    let stop = std.meta.local(mut b, "stop")
+    let total = if p.total is .Some(index) { p.fields[index].limit } else { std.u64.MAX }
+    let bound = std.meta.u64_lit(mut b, total)
+    steps.push(.Let { name: "stop", ty: t.size, value: quote { capacity($dst, $at, $tail, $limit, $bound)? } })
+    let span = slice(mut b, dst, at, stop)
+    let call = std.meta.push_expr(mut b, .CallClosure { closure: "fill", args: [std.meta.inout_arg(span)] })
+    let value = quote { filled($at, $stop, $call?)? }
+    steps.push(.Let { name: "end${i}", ty: t.size, value })
+    if p.fields[i].validator is .Some(cb) {
+        let data = slice(mut b, dst, at, e.at[i + 1])
+        steps.push(.Do { expr: validator(mut b, cb, data) })
+    }
+}
+
+// Only the last variable field has a known amount of space after reserving the suffix.
+priv fn fill_writer(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>,
+                    p: Plan, t: Types, e: Edges) fails { std.meta.Refused } {
+    if p.dynamic.len() == 0 { fail invalid("", "Fill requires a variable byte slice") }
+    let index = p.dynamic[p.dynamic.len() - 1]
+    if !(p.fields[index].shape is .Body) { fail invalid("", "the last variable field must be a byte slice") }
+    if p.fields[index].sizing is .Controller(c) && dynamic(p.fields[c]) {
+        fail invalid(p.fields[c].name, "Fill needs a fixed-width prefix for the produced bytes")
+    }
+    let fields = input_fields(p, .Some(index))
+    let args: Vec<std.meta.ParamSig> = [param("dst", t.bytes, .Inout)]
+    let header = std.meta.push_ty(mut b, .Emitted { item: items.len() })
+    if fields.len() != 0 { args.push(param("fields", header, .Read)) }
+    items.push(.Struct { name: "${p.name}.Header", fields })
+    let ty = std.meta.ClosureType { params: [.Mut { ty: t.bytes }], ret: t.size, forwards_fails: true }
+    args.push(param("fill", std.meta.push_ty(mut b, .Closure { ty }), .Read))
+    let values = std.meta.param(mut b, 1)
+    let dst = std.meta.param(mut b, 0)
+    let steps = preflight(mut b, p, t, e, values, .Fill(index))
+    let writes = stores(mut b, p, t, e, dst, values, .Fill(index))?
+    let body = std.meta.seq(mut b, steps, std.meta.seq(mut b, writes, e.end))
+    items.push(method("${p.name}.write_with", move args, t.size, body))
+}

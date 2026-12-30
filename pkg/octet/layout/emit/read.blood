@@ -57,7 +57,7 @@ priv fn read_steps(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges) -> Vec<
         let at = e.at[i]
         let end = e.at[i + 1]
         suffix -= f.width
-        if f.controller is .Some(controller) {
+        if f.sizing is .Controller(controller) {
             let value = read_extent(mut b, p, i, controller, e, suffix, total)?
             steps.push(.Let { name: "end${i}", ty: t.size, value })
             if p.fields[controller].role is .Total {
@@ -69,6 +69,13 @@ priv fn read_steps(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges) -> Vec<
             if f.shape is .Encoded(a) {
                 steps.push(.Do { expr: quote { require($src, $end)? } })
                 decode_exact(mut b, mut steps, t, a, src, e, i)
+            }
+        } else if f.sizing is .Rest {
+            let tail = std.meta.u64_lit(mut b, suffix)
+            steps.push(.Let { name: "end${i}", ty: t.size, value: quote { rest_end($src, $at, $tail)? } })
+            if f.limit < std.u64.MAX {
+                let limit = std.meta.u64_lit(mut b, f.limit)
+                steps.push(.Do { expr: quote { fit($end - $at, $limit)? } })
             }
         } else if f.shape is .Encoded(a) {
             decode(mut b, mut steps, t, a, src, at, i, suffix, total)
@@ -106,7 +113,10 @@ priv fn read_steps(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges) -> Vec<
         }
         let boundary = i + 1 == p.fields.len() || dynamic(p.fields[i + 1])
         if boundary || checks.len() != 0 {
-            let needed = if f.shift != 0 { quote { $at + 1u64 } } else { end }
+            let needed = if f.shift != 0 {
+                let bytes = std.meta.u64_lit(mut b, f.group_bytes)
+                quote { $at + $bytes }
+            } else { end }
             steps.push(.Do { expr: quote { require($src, $needed)? } })
         }
         steps.append_move(move checks)
@@ -127,8 +137,13 @@ priv fn readers(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, p: Plan,
     let tail = slice(mut b, raw, end, quote { $raw.len })
     let read = std.meta.seq(mut b, steps, quote { ($view, $tail) })
     let pair = std.meta.push_ty(mut b, .Tuple { items: [t.view, t.bytes] })
+    let read_def = std.meta.emitted_def(items.len())
     items.push(method("${p.name}.read", [param("src", t.bytes, .Read)], pair, read))
-    steps.push(.Do { expr: quote { exact($raw, $end)? } })
-    let checked = std.meta.seq(mut b, steps, view)
+    let call = std.meta.fn_call(mut b, read_def, [std.meta.read_arg(raw)])
+    let decoded = std.meta.local(mut b, "view")
+    let span = std.meta.field_expr(mut b, decoded, "raw")
+    let checked = std.meta.tuple_bind(mut b, ["view", "tail"], quote { $call? },
+        quote { exact($raw, $span.len)?; $decoded })
     items.push(method("${p.name}.view", [param("src", t.bytes, .Read)], t.view, checked))
+    items.push(emit_read_at(mut b, p.name, t.bytes, t.size, t.view, read_def))
 }

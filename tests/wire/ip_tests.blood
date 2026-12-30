@@ -55,3 +55,71 @@ test "IPv4 IHL counts header words and keeps options inside the checksum" {
     dst[21] ^= 1
     assert (try Datagram.read(dst)) is .Err(.Mismatch { at: 10, .. })
 }
+
+@derive(octet.Layout, octet.Fill)
+@octet.be
+service MuxFrame {
+    @octet.length_of(payload) fn length() -> octet.U24
+    fn kind() -> u8
+    fn flags() -> u8
+    @octet.bits(width: 1) @octet.constant(value: 0) fn reserved() -> u8
+    @octet.bits(width: 31) fn stream_id() -> u32
+    fn payload() -> [u8]
+}
+
+test "multi-byte bit groups and U24 length pack a nine-byte multiplexed frame header" {
+    let dst = [0xffu8; 15]
+    let n = MuxFrame.write_with(mut dst, kind: 1, flags: 0x25, stream_id: 0x7fff_fffe) { mut body =>
+        std.slice.copy_bytes(mut body, b"hello")
+    }?
+    assert n == 14 && dst[14] == 0xff
+    assert std.slice.eq(dst[..14], b"\x00\x00\x05\x01\x25\x7f\xff\xff\xfehello")
+    let view = MuxFrame.view(dst[..14])?
+    assert view.length() == 5 && view.kind() == 1 && view.flags() == 0x25
+    assert view.reserved() == 0 && view.stream_id() == 0x7fff_fffe
+    assert std.slice.eq(view.payload(), b"hello")
+
+    // High bit of byte 5 belongs to `reserved` and must be rejected before payload access.
+    dst[5] |= 0x80
+    assert (try MuxFrame.view(dst[..14])) is .Err(.Mismatch { at: 5, expected: 0, actual: 1 })
+    assert (try MuxFrame.write(mut dst, kind: 0, flags: 0, stream_id: 0x8000_0000, payload: b""))
+        is .Err(.TooLong { length: 0x8000_0000, limit: 0x7fff_ffff })
+}
+
+@derive(octet.Layout)
+@octet.le
+service LittleBits {
+    @octet.bits(width: 5) fn high() -> u8
+    @octet.bits(width: 19) fn low() -> u32
+}
+
+test "little-endian multi-byte bit groups pack inside a 24-bit word" {
+    let dst = [0u8; 3]
+    // (0b10101 << 19) | 0x5_4321 = 0xAD_4321 -> LE bytes: 21 43 AD
+    let view = LittleBits.write(mut dst, high: 0b10101, low: 0x5_4321)?
+    assert std.slice.eq(view.bytes(), b"\x21\x43\xad")
+    let decoded = LittleBits.view(dst)?
+    assert decoded.high() == 0b10101 && decoded.low() == 0x5_4321
+}
+
+@derive(octet.Layout)
+@octet.be
+service WideBitGroups {
+    @octet.bits(width: 12) fn tag40() -> u16
+    @octet.bits(width: 28) fn seq40() -> u32
+    @octet.bits(width: 1) fn mark64() -> u8
+    @octet.bits(width: 63) fn payload64() -> u64
+}
+
+test "five-byte and 64-bit bit groups preserve extreme bit shifts without overflow" {
+    let dst = [0xffu8; 14]
+    let max63 = 0x7fff_ffff_ffff_ffffu64
+    let view = WideBitGroups.write(mut dst, tag40: 0xabc, seq40: 0xdef_1234, mark64: 1, payload64: max63)?
+    assert std.slice.eq(view.bytes(), b"\xab\xcd\xef\x12\x34\xff\xff\xff\xff\xff\xff\xff\xff")
+    let decoded = WideBitGroups.view(dst[..13])?
+    assert decoded.tag40() == 0xabc && decoded.seq40() == 0xdef_1234
+    assert decoded.mark64() == 1 && decoded.payload64() == max63
+    assert dst[13] == 0xff
+    assert (try WideBitGroups.write(mut dst, tag40: 0, seq40: 0, mark64: 0, payload64: max63 + 1))
+        is .Err(.TooLong { length: 0x8000_0000_0000_0000, limit: 0x7fff_ffff_ffff_ffff })
+}

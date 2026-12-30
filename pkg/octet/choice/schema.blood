@@ -1,18 +1,40 @@
 namespace octet
 
+/// Choose `le` or `be` on the enum and assign each variant an explicit tag (`tag_bytes`: 1, 2 or 4).
+/// `framed` adds one byte of payload length after the tag. A framed enum may
+/// declare one `unknown` variant `(Tag, [u8])` to borrow unrecognized payloads.
+/// `read` returns the unused suffix. `view` requires an exact match.
+/// Pass `decode` directly to `choice.walk` for a `Result` with the value and consumed width.
+/// Other layouts can use the enum directly as a field type.
+/// Only `write` validates that a manually constructed unknown value has a representable wire format.
+@deriver(derive_choice, attrs: ChoiceAttrs,
+    uses: [octet.Error, std.Result, Reader, Writer],
+    outputs: ["fn {T}.read", "fn {T}.decode", "fn {T}.view", "fn {T}.write", "fn {T}.size",
+              "fn {T}.read_at", "impl Reader for {T}", "impl Writer for {T}"])
+pub trait Choice {}
+
 @derive(Copy)
 pub struct ChoiceAttrs {
     le: bool = false
     be: bool = false
     framed: bool = false
+    tag_bytes: i64 = 1
     tag: i64 = -1
     unknown: bool = false
 }
 
+@derive(Copy)
+priv enum CaseField {
+    Scalar(std.meta.Scalar)
+    U24
+    U48
+    Bytes(u64)
+}
+
 priv struct Case {
     name: str
-    payload: Vec<std.meta.Scalar>
-    tag: u8
+    payload: Vec<CaseField>
+    tag: u64
     width: u64
 }
 
@@ -20,29 +42,69 @@ priv struct ChoiceSchema {
     name: str
     big: bool
     framed: bool
+    tag_bytes: u64
     cases: Vec<Case>
     unknown: Option<str>
 }
 
-priv fn choice_case(s: std.meta.Schema, v: std.meta.Variant, tag: u8, framed: bool) -> Case fails { std.meta.Refused } {
-    let payload = Vec.with_capacity<std.meta.Scalar>(v.fields.len())
+priv fn tag_scalar_kind(tag_bytes: u64) -> std.meta.Scalar {
+    match tag_bytes {
+        2 => .U16
+        4 => .U32
+        _ => .U8
+    }
+}
+
+priv fn case_field_width(item: CaseField) -> u64 {
+    match item {
+        .Scalar(kind) => scalar_width(kind)
+        .U24 => 3
+        .U48 => 6
+        .Bytes(len) => len
+    }
+}
+
+priv fn choice_field(s: std.meta.Schema, variant: str, ty: std.meta.Ty) -> CaseField fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Scalar { kind } => {
+            if scalar_width(kind) == 0 { fail invalid(variant, "expected a fixed-width scalar or byte array") }
+            .Scalar(kind)
+        }
+        .Array { elem, len } => {
+            if len == 0 || !(std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }) {
+                fail invalid(variant, "expected a nonempty byte array")
+            }
+            .Bytes(len.to_u64())
+        }
+        .Named { def, args } if args.is_empty() => {
+            let path = std.meta.def_info(s, def).path
+            if path == "octet.U24" { return .U24 }
+            if path == "octet.U48" { return .U48 }
+            fail invalid(variant, "expected a fixed-width scalar or byte array")
+        }
+        _ => fail invalid(variant, "expected a fixed-width scalar or byte array")
+    }
+}
+
+priv fn choice_case(s: std.meta.Schema, v: std.meta.Variant, tag: u64, framed: bool) -> Case fails { std.meta.Refused } {
+    let payload = Vec.with_capacity<CaseField>(v.fields.len())
     let width = 0u64
     for f in v.fields {
-        let .Scalar { kind } = std.meta.ty_node(s, f.ty) else {
-            fail invalid(v.name, "expected a fixed-width numeric payload")
-        }
-        let bytes = scalar_width(kind)
-        if bytes == 0 { fail invalid(v.name, "expected a fixed-width numeric payload") }
-        payload.push(kind)
-        width += bytes
+        let item = choice_field(s, v.name, f.ty)?
+        payload.push(item)
+        width += case_field_width(item)
     }
     if framed && width > 255 { fail invalid(v.name, "payload exceeds the one-byte frame length") }
     Case { name: v.name.clone(), payload, tag, width }
 }
 
-priv fn is_unknown(s: std.meta.Schema, v: std.meta.Variant) -> bool {
+priv fn is_unknown(s: std.meta.Schema, v: std.meta.Variant, tag_bytes: u64) -> bool {
     if v.fields.len() != 2 { return false }
-    if !(std.meta.ty_node(s, v.fields[0].ty) is .Scalar { kind: .U8 }) { return false }
+    let expected = tag_scalar_kind(tag_bytes)
+    let .Scalar { kind } = std.meta.ty_node(s, v.fields[0].ty) else { return false }
+    if (kind is .U8) != (expected is .U8) || (kind is .U16) != (expected is .U16) || (kind is .U32) != (expected is .U32) {
+        return false
+    }
     let .Slice { elem } = std.meta.ty_node(s, v.fields[1].ty) else { return false }
     std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }
 }
@@ -57,35 +119,47 @@ priv fn choice_schema(s: std.meta.Schema) -> ChoiceSchema fails { std.meta.Refus
     let little = std.meta.attr_bool(attrs, "le")?
     let big = std.meta.attr_bool(attrs, "be")?
     let framed = std.meta.attr_bool(attrs, "framed")?
+    let raw_tag_bytes = std.meta.attr_int(attrs, "tag_bytes", 1)?
+    if raw_tag_bytes != 1 && raw_tag_bytes != 2 && raw_tag_bytes != 4 {
+        fail invalid("", "tag_bytes must be 1, 2 or 4")
+    }
+    let tag_bytes = raw_tag_bytes.to_u64()
+    let max_tag = ((1u64 << (8 * tag_bytes)) - 1).to_i64()
+    let tag_space = 1u64 << (8 * tag_bytes)
     if little == big { fail invalid("", "select exactly one enum byte order: le or be") }
     if std.meta.attr_int(attrs, "tag", -1)? != -1 || std.meta.attr_bool(attrs, "unknown")? {
         fail invalid("", "tag and unknown belong on enum variants")
     }
     let cases = Vec.with_capacity<Case>(variants.len())
     let unknown: Option<str> = .None
-    let used = [false; 256]
     for v in variants {
         if !v.fields.is_empty() && !v.positional {
             fail invalid(v.name, "expected a unit variant or positional payload")
         }
-        if std.meta.attr_bool(v.attrs, "le")? || std.meta.attr_bool(v.attrs, "be")? || std.meta.attr_bool(v.attrs, "framed")? {
-            fail invalid(v.name, "byte order and framing belong on the enum")
+        if std.meta.attr_bool(v.attrs, "le")? || std.meta.attr_bool(v.attrs, "be")?
+            || std.meta.attr_bool(v.attrs, "framed")? || std.meta.has_attr(v.attrs, "tag_bytes")? {
+            fail invalid(v.name, "byte order, tag_bytes and framing belong on the enum")
         }
         if std.meta.attr_bool(v.attrs, "unknown")? {
-            if !framed || std.meta.has_attr(v.attrs, "tag")? || unknown is .Some(_) || !is_unknown(s, v) {
-                fail invalid(v.name, "expected one untagged (u8, [u8]) fallback in a framed Choice")
+            if !framed || std.meta.has_attr(v.attrs, "tag")? || unknown is .Some(_) || !is_unknown(s, v, tag_bytes) {
+                fail invalid(v.name, "expected one untagged (tag, [u8]) fallback in a framed Choice")
             }
             unknown = .Some(v.name.clone())
             continue
         }
         let tag = std.meta.attr_int(v.attrs, "tag", -1)?
-        if tag < 0 || tag > 255 { fail invalid(v.name, "expected an explicit tag between 0 and 255") }
-        let index = tag.to_u64()
-        if used[index] { fail invalid(v.name, "duplicate tag") }
-        used[index] = true
-        cases.push(choice_case(s, v, tag.to_u8(), framed)?)
+        if tag < 0 || tag > max_tag {
+            fail invalid(v.name, "expected an explicit tag within tag_bytes")
+        }
+        let u_tag = tag.to_u64()
+        for prev in cases {
+            if prev.tag == u_tag { fail invalid(v.name, "duplicate tag") }
+        }
+        cases.push(choice_case(s, v, u_tag, framed)?)
     }
     if cases.is_empty() && unknown is .None { fail invalid("", "Choice requires at least one variant") }
-    if cases.len() == 256 && unknown is .Some(name) { fail invalid(name, "all tags are assigned to known variants") }
-    ChoiceSchema { name: target.name.clone(), big, framed, cases, unknown }
+    if cases.len() == tag_space && unknown is .Some(name) {
+        fail invalid(name, "all tags are assigned to known variants")
+    }
+    ChoiceSchema { name: target.name.clone(), big, framed, tag_bytes, cases, unknown }
 }

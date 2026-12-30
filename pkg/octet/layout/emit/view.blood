@@ -1,5 +1,39 @@
 namespace octet
 
+priv fn input_name(t: Types) -> str {
+    if t.embedded { "embedded" } else { "input" }
+}
+
+priv fn input_fields(p: Plan, skip: Option<u64>) -> Vec<std.meta.StructField> {
+    let fields: Vec<std.meta.StructField> = []
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        if !(f.role is .Input) { continue }
+        if skip is .Some(index) && i == index { continue }
+        let ty = if f.shape is .Encoded(a) { a.input } else { f.ty }
+        fields.push(std.meta.StructField { name: f.name.clone(), ty })
+    }
+    fields
+}
+
+priv fn records(mut b: std.meta.Builder, p: Plan, t: Types) -> Vec<std.meta.Item> {
+    let input = std.meta.push_ty(mut b, .Named { def: t.link, args: [t.input] })
+    let members: Vec<std.meta.StructField> = [
+        std.meta.StructField { name: "raw", ty: t.bytes, private: true },
+        std.meta.StructField { name: input_name(t), ty: input, private: true },
+    ]
+    for i in p.dynamic {
+        if p.fields[i].shape is .Encoded(a) {
+            members.push(std.meta.StructField { name: "value${i}", ty: a.output, private: true })
+        }
+        if i != p.dynamic[p.dynamic.len() - 1] {
+            members.push(std.meta.StructField { name: "end${i}", ty: t.size, private: true })
+        }
+    }
+    [std.meta.Item.Struct { name: "${p.name}.Fields", fields: input_fields(p, .None) },
+     std.meta.Item.Struct { name: "${p.name}.View", fields: members }]
+}
+
 priv struct Edges {
     // Field i occupies [at[i], at[i + 1]). Packed fields may share a boundary.
     at: Vec<std.meta.Expr>
@@ -28,8 +62,12 @@ priv fn edges(mut b: std.meta.Builder, p: Plan, view: Option<std.meta.Expr>) -> 
         if dynamic(field) {
             if view is .Some(v) {
                 if i == p.dynamic[p.dynamic.len() - 1] {
-                    let tail = std.meta.u64_lit(mut b, suffix)
-                    anchor = .Some(quote { $v.raw.len - $tail })
+                    anchor = if suffix == 0 {
+                        .Some(quote { $v.raw.len })
+                    } else {
+                        let tail = std.meta.u64_lit(mut b, suffix)
+                        .Some(quote { $v.raw.len - $tail })
+                    }
                 } else {
                     anchor = .Some(std.meta.field_expr(mut b, v, "end${i}"))
                 }
@@ -47,9 +85,11 @@ priv fn edges(mut b: std.meta.Builder, p: Plan, view: Option<std.meta.Expr>) -> 
 priv fn fetch(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.meta.Expr, end: std.meta.Expr) -> std.meta.Expr {
     let .Number(kind) = f.shape else { return slice(mut b, raw, at, end) }
     if f.bits == 0 { return load_scalar(mut b, kind, f.big, raw, at) }
+    let bytes = std.meta.u64_lit(mut b, f.group_bytes)
+    let big = if f.big { quote { true } } else { quote { false } }
     let shift = std.meta.u64_lit(mut b, f.shift)
     let mask = std.meta.u64_lit(mut b, max_value(f))
-    quote { extract_bits($raw, $at, $shift, $mask) }
+    narrow(mut b, kind, quote { extract_bits($raw, $at, $bytes, $big, $shift, $mask) })
 }
 
 priv fn decoded_value(mut b: std.meta.Builder, i: u64) -> std.meta.Expr {
@@ -68,7 +108,7 @@ priv fn as_view(mut b: std.meta.Builder, p: Plan, t: Types, raw: std.meta.Expr, 
         let f = p.fields[i]
         if f.shape is .Encoded(a) {
             // Only built-in varints guarantee the decoded value is the input, not a borrowed or normalized value.
-            let value = if !(a.varint is .None) && written is .Some(fields) {
+            let value = if a.builtin_varint && written is .Some(fields) {
                 write_arg(mut b, fields, f, i)
             } else { decoded_value(mut b, i) }
             init.push(std.meta.FieldInit { name: "value${i}", value })

@@ -1,0 +1,40 @@
+namespace octet
+
+priv fn invalid(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn param(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None }
+}
+
+priv fn method(move name: str, move params: Vec<std.meta.ParamSig>, result: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
+    .Fn { name: move name, params: move params, return_type: result, needs: [], overflow: .Default, body }
+}
+
+priv fn slice(mut b: std.meta.Builder, base: std.meta.Expr, start: std.meta.Expr, end: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .ByteSlice { base, start, end })
+}
+
+priv fn emit_read_at(mut b: std.meta.Builder, type_name: str, bytes_ty: std.meta.Ty,
+                     size_ty: std.meta.Ty, out_ty: std.meta.Ty, read_def: std.meta.Def) -> std.meta.Item {
+    let src = std.meta.param(mut b, 0)
+    let at = std.meta.param(mut b, 1)
+    let start = std.meta.local(mut b, "start")
+    let rest = std.meta.local(mut b, "rest")
+    let tail = std.meta.local(mut b, "tail")
+    let decoded = std.meta.local(mut b, "decoded")
+    let call = quote { $read_def($rest) }
+    let guarded = quote { try { $call? } catch {
+        Error.NeedMore { .. } => fail Error.InvalidLength { at: $start },
+        Error.Trailing { at: pos } => fail Error.Trailing { at: rebase_offset($start, pos) },
+        Error.InvalidLength { at: pos } => fail Error.InvalidLength { at: rebase_offset($start, pos) },
+        Error.Mismatch { at: pos, expected, actual } => fail Error.Mismatch { at: rebase_offset($start, pos), expected, actual },
+        _ => ?
+    } }
+    let body = std.meta.tuple_bind(mut b, ["decoded", "tail"], guarded,
+        quote { advance_at($rest.len, $tail.len, mut $at)?; $decoded })
+    let with_rest = std.meta.let_expr(mut b, "rest", bytes_ty, quote { slice_from($src, $start)? }, body)
+    let with_start = std.meta.let_expr(mut b, "start", size_ty, at, with_rest)
+    method("${type_name}.read_at", [param("src", bytes_ty, .Read), param("at", size_ty, .Inout)], out_ty, with_start)
+}

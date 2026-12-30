@@ -1,0 +1,271 @@
+namespace octet
+
+// Carries the write type through View without storing a second copy of the input.
+@derive(Copy)
+priv struct Input<Fields> {}
+
+priv trait Reader {
+    fn read(src: [u8]) -> (Self, u64) from {src} fails { Error }
+}
+
+priv trait Writer {
+    fn size(value: Self) -> u64 fails { Error }
+    fn write(mut dst: [u8], value: Self) -> u64 fails { Error }
+}
+
+@derive(Copy)
+priv enum Child { Layout, Embedded, Choice }
+
+@derive(Copy)
+priv struct Adapter {
+    ops: Operations
+    input: std.meta.Ty
+    output: std.meta.Ty
+    u64_codec: bool = false
+    builtin_varint: bool = false
+    reports_need_more: bool = true
+    adds_external_errors: bool = false
+}
+
+@derive(Copy)
+priv enum Operations {
+    Trait { marker: std.meta.Ty, contract: std.meta.Def, raise: Option<std.meta.Expr> }
+    Embedded { reader: std.meta.Def, writer: std.meta.Def }
+    Nested { size: std.meta.Def, read: std.meta.Def, write: std.meta.Def, choice: bool }
+}
+
+@derive(Copy)
+priv enum FrameBound {
+    Open
+    Exact
+    Clamped(std.meta.Expr)
+}
+
+priv fn sibling(items: Vec<std.meta.Item>, path: str) -> std.meta.Def fails { std.meta.Refused } {
+    for i in 0..items.len() {
+        if items[i] is .Fn { name, .. } && name == path { return std.meta.emitted_def(i) }
+    }
+    fail invalid(path, "missing generated function")
+}
+
+priv fn embed(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema,
+              name: str, view: std.meta.Ty, input: std.meta.Ty) fails { std.meta.Refused } {
+    let read = sibling(items, "${name}.read")?
+    let size = sibling(items, "${name}.size")?
+    let write = sibling(items, "${name}.encode")?
+    let first = std.meta.param(mut b, 0)
+    let second = std.meta.param(mut b, 1)
+    let decode = nested_read(mut b, read, [std.meta.read_arg(first)])
+    items.push(.Impl { trait_def: std.meta.declared_use(s, "octet.Reader")?, self_type: view, fns: [
+        std.meta.ImplFn { name: "read", overflow: .Default, body: decode },
+    ] })
+    items.push(.Impl { trait_def: std.meta.declared_use(s, "octet.Writer")?, self_type: input, fns: [
+        std.meta.ImplFn { name: "size", overflow: .Default, body: quote { $size($first)? } },
+        std.meta.ImplFn { name: "write", overflow: .Default, body: quote { $write(mut $first, $second)? } },
+    ] })
+}
+
+priv fn nested_args(s: std.meta.Schema, attrs: Vec<std.meta.Attr>) -> Option<Vec<std.meta.AttrArg>> {
+    for a in attrs {
+        if std.meta.def_info(s, a.by).path == "octet.nested" { return .Some(a.args.clone()) }
+    }
+    .None
+}
+
+priv fn layout_input(s: std.meta.Schema, shape: std.meta.DefShape) -> Option<(std.meta.Ty, Child)> {
+    let .Struct { fields, .. } = shape else { return .None }
+    if fields.len() < 2 { return .None }
+    let .Named { def, args } = std.meta.ty_node(s, fields[1].ty) else { return .None }
+    let info = std.meta.def_info(s, def)
+    if args.len() != 1 || (info.path != "octet.Input" && info.generic_path != "octet.Input") { return .None }
+    let kind = if fields[1].name == "embedded" { Child.Embedded } else { Child.Layout }
+    .Some((args[0], kind))
+}
+
+priv fn binding_args(s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64,
+                     def: std.meta.Def) -> Option<Vec<std.meta.AttrArg>> fails { std.meta.Refused } {
+    if nested_args(s, ops[i].attrs) is .Some(args) { return .Some(move args) }
+    let name = ops[i].sig.name
+    let .Named { args: params, .. } = std.meta.ty_node(s, ops[i].sig.return_type) else { fail invalid(name, "expected a named child") }
+    if !params.is_empty() { fail invalid(name, "specify @octet.nested for a generic child") }
+    let found: Option<Vec<std.meta.AttrArg>> = .None
+    for op in ops {
+        let .Named { def: other, args: params, .. } = std.meta.ty_node(s, op.sig.return_type) else { continue }
+        if other.id != def.id || !params.is_empty() { continue }
+        let .Some(args) = nested_args(s, op.attrs) else { continue }
+        if found is .Some(_) { fail invalid(name, "multiple bindings for this type; specify @octet.nested on this field") }
+        found = .Some(move args)
+    }
+    move found
+}
+
+priv fn nested_adapter(s: std.meta.Schema, fields: Vec<std.meta.OpSig>, i: u64, def: std.meta.Def,
+                       input: std.meta.Ty, kind: Child) -> Adapter fails { std.meta.Refused } {
+    let name = fields[i].sig.name
+    let output = fields[i].sig.return_type
+    let .Some(args) = binding_args(s, fields, i, def)? else {
+        if kind is .Layout {
+            let child = std.meta.def_info(s, def).path.strip_suffix(".View") ?? "Child"
+            fail invalid(name, "use @derive(octet.Embedded) on ${child} or, for additional errors, @octet.nested(read: ${child}.read, write: ${child}.encode, size: ${child}.size)")
+        }
+        let reader = std.meta.declared_use(s, "octet.Reader")?
+        let writer = std.meta.declared_use(s, "octet.Writer")?
+        return Adapter { ops: .Embedded { reader, writer }, input, output }
+    }
+    let .Some(size) = std.meta.attr_fn(args, "size")? else { fail invalid(name, "missing child size") }
+    let .Some(read) = std.meta.attr_fn(args, "read")? else { fail invalid(name, "missing child reader") }
+    let .Some(write) = std.meta.attr_fn(args, "write")? else { fail invalid(name, "missing child writer") }
+    if args.len() != 3 { fail invalid(name, "expected size, read and write") }
+    let ops = Operations.Nested { size, read, write, choice: kind is .Choice }
+    let adds_external_errors = !only_octet_error(s, size) || !only_octet_error(s, read) || !only_octet_error(s, write)
+    Adapter { ops, input, output, adds_external_errors }
+}
+
+priv fn consumed(src: [u8], tail: [u8]) -> u64 fails { Error } {
+    if tail.len > src.len { fail .InvalidLength { at: 0 } }
+    src.len - tail.len
+}
+
+priv fn nested_read(mut b: std.meta.Builder, read: std.meta.Def, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    let src = args[0].value
+    let call = std.meta.fn_call(mut b, read, args)
+    let child = std.meta.local(mut b, "child")
+    let tail = std.meta.local(mut b, "tail")
+    let pair = quote { ($child, consumed($src, $tail)?) }
+    std.meta.tuple_bind(mut b, ["child", "tail"], quote { $call? }, pair)
+}
+
+// The deriver infers `fails` from named constructors, not from `Result` propagation.
+priv fn raise_error(mut b: std.meta.Builder, name: str, def: std.meta.Def, shape: std.meta.DefShape) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Enum { variants, .. } = shape else { fail invalid(name, "expected an enum error") }
+    let arms = Vec.with_capacity<std.meta.MatchArm>(variants.len())
+    for v in variants {
+        let pat = std.meta.variant_bind_pat(mut b, def, v.name, "detail_", v.fields)
+        let args: Vec<std.meta.FieldInit> = [
+            std.meta.FieldInit { name: field.name.clone(), value: std.meta.local(mut b, "detail_".concat(field.name)) }
+            for field in v.fields
+        ]
+        let cause = if v.positional { std.meta.positional_variant(mut b, def, v.name, args) }
+        else { std.meta.push_expr(mut b, .EnumInit { ty: def, type_args: [], variant: v.name.clone(), fields: args }) }
+        arms.push(std.meta.arm(mut b, pat, quote { fail $cause }))
+    }
+    std.meta.match_expr(mut b, std.meta.local(mut b, "error"), arms)
+}
+
+priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64,
+                def: std.meta.Def) -> Adapter fails { std.meta.Refused } {
+    let name = ops[i].sig.name
+    let marker = ops[i].sig.return_type
+    let codec = std.meta.def_info(s, def)
+    if codec.shape is .Enum { .. } { return nested_adapter(s, ops, i, def, marker, .Choice)? }
+    if layout_input(s, codec.shape) is .Some((input, kind)) {
+        return nested_adapter(s, ops, i, def, input, kind)?
+    }
+    if nested_args(s, ops[i].attrs) is .Some(_) { fail invalid(name, "expected a child View or choice") }
+    let .Struct { fields, .. } = codec.shape else { fail invalid(name, "expected a codec marker") }
+    for field in fields {
+        if field.name != "binding" { continue }
+        let .Named { def: binding, args } = std.meta.ty_node(s, field.ty) else { break }
+        let info = std.meta.def_info(s, binding)
+        if info.path != "octet.Binding" && info.generic_path != "octet.Binding" { break }
+        if args.len() != 3 { break }
+        let contract = std.meta.declared_use(s, "octet.Codec")?
+        let .Named { def: error, .. } = std.meta.ty_node(s, args[2]) else { fail invalid(name, "expected an enum error") }
+        let cause = std.meta.def_info(s, error)
+        let native_error = cause.path == "octet.Error"
+        let raise: Option<std.meta.Expr> = if native_error { .None } else { .Some(raise_error(mut b, name, error, cause.shape)?) }
+        let u64_codec = std.meta.ty_node(s, args[0]) is .Scalar { kind: .U64 }
+            && std.meta.ty_node(s, args[1]) is .Scalar { kind: .U64 }
+        let builtin_varint = codec.path == "octet.Uleb128"
+            || codec.path == "octet.Sleb128"
+            || codec.path == "octet.ZigZag"
+        return Adapter { input: args[0], output: args[1], u64_codec, builtin_varint,
+                         ops: .Trait { marker, raise, contract }, reports_need_more: native_error,
+                         adds_external_errors: !native_error }
+    }
+    fail invalid(name, "expected binding: octet.Binding<In, Out, E>")
+}
+
+priv fn codec_call(mut b: std.meta.Builder, a: Adapter, op: str, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    match a.ops {
+        .Trait { marker, contract, raise } => {
+            let call = std.meta.trait_call_typed(mut b, contract, op, [marker], args)
+            let .Some(handler) = raise else { return quote { unwrap_codec($call)? } }
+            let error = std.meta.bind_pat(mut b, "error")
+            quote { match $call {
+                std.Result.Ok { value } => value
+                std.Result.Err { error: $error } => $handler
+            } }
+        }
+        .Embedded { reader, writer } => {
+            let call = if op == "read" {
+                std.meta.trait_call_typed(mut b, reader, op, [a.output], args)
+            } else {
+                std.meta.trait_call_typed(mut b, writer, op, [a.input], args)
+            }
+            quote { $call? }
+        }
+        .Nested { size, read, write, choice } => {
+            if op == "read" { return nested_read(mut b, read, args) }
+            let target = if op == "size" { size } else { write }
+            let call = std.meta.fn_call(mut b, target, args)
+            if choice && op == "size" { call } else { quote { $call? } }
+        }
+    }
+}
+
+priv fn decode_value(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
+                     span: std.meta.Expr, i: u64, at: std.meta.Expr, bound: FrameBound) -> std.meta.Expr {
+    let call = codec_call(mut b, a, "read", [std.meta.read_arg(span)])
+    // More input cannot extend a child past its declared boundary.
+    if a.reports_need_more {
+        call = match bound {
+            .Open => call
+            .Exact => quote { try { $call } catch {
+                Error.NeedMore { .. } => fail Error.InvalidLength { at: $at }
+                _ => ?
+            } }
+            .Clamped(done) => quote { try { $call } catch {
+                Error.NeedMore { at: pos, missing } => {
+                    if $done { fail Error.InvalidLength { at: $at } }
+                    fail Error.NeedMore { at: pos, missing }
+                }
+                _ => ?
+            } }
+        }
+    }
+    let pair = std.meta.push_ty(mut b, .Tuple { items: [a.output, t.size] })
+    steps.push(.Let { name: "decoded${i}", ty: pair, value: call })
+    let decoded = std.meta.local(mut b, "decoded${i}")
+    std.meta.field_expr(mut b, decoded, "1")
+}
+
+priv fn decode(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
+               src: std.meta.Expr, at: std.meta.Expr, i: u64, suffix: u64, total: Option<std.meta.Expr>) {
+    let remaining = std.meta.u64_lit(mut b, suffix)
+    let bound: FrameBound = .Open
+    let stop = if total is .Some(n) {
+        bound = .Clamped(quote { $n - $remaining <= $src.len })
+        quote { if $n - $remaining < $src.len { $n - $remaining } else { $src.len } }
+    } else { quote { $src.len } }
+    let tail = slice(mut b, src, at, stop)
+    let count = decode_value(mut b, mut steps, t, a, tail, i, at, bound)
+    let end = quote { checked_extent($tail, $at, $count, $remaining)? }
+    steps.push(.Let { name: "end${i}", ty: t.size, value: end })
+}
+
+priv fn encode(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, a: Adapter, dst: std.meta.Expr,
+               arg: std.meta.Expr, at: std.meta.Expr, end: std.meta.Expr) {
+    let space = slice(mut b, dst, at, end)
+    let written = codec_call(mut b, a, "write", [std.meta.inout_arg(space), std.meta.read_arg(arg)])
+    steps.push(.Do { expr: quote { verify($at, $end - $at, $written)? } })
+}
+
+priv fn decode_exact(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types, a: Adapter,
+                     src: std.meta.Expr, e: Edges, i: u64) {
+    let at = e.at[i]
+    let end = e.at[i + 1]
+    let span = slice(mut b, src, at, end)
+    let count = decode_value(mut b, mut steps, t, a, span, i, at, .Exact)
+    steps.push(.Do { expr: quote { verify($at, $end - $at, $count)? } })
+}

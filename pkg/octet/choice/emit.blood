@@ -56,9 +56,10 @@ priv fn choice_decode(mut b: std.meta.Builder, target: std.meta.Def, config: Cho
     let start = config.tag_bytes + (if config.framed { 1u64 } else { 0u64 })
     let tag_kind = tag_scalar_kind(config.tag_bytes)
     let len_at = std.meta.u64_lit(mut b, config.tag_bytes)
+    let args = Vec.new<std.meta.CallArg>()
     for c in config.cases {
         let required = std.meta.u64_lit(mut b, start + c.width)
-        let args = Vec.with_capacity<std.meta.CallArg>(c.payload.len())
+        args.clear()
         let offset = start
         for i in 0..c.payload.len() {
             let item = c.payload[i]

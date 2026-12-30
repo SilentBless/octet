@@ -21,7 +21,7 @@ Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26),
 
 ```sh
 blood new hello && cd hello
-blood pkg add github:SilentBless/octet@v0.1.0 --path pkg/octet
+blood pkg add github:SilentBless/octet@v0.2.0 --path pkg/octet
 ```
 
 Add this PNG `Chunk` definition and test to the end of `main.blood`, then run `blood test`:

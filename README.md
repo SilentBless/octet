@@ -17,7 +17,7 @@ Octet turns binary wire declarations into compile-time readers and writers with 
 
 ## Quick start
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), create a new project, and add `octet`:
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), create a new project, and add `octet`:
 
 ```sh
 blood new hello && cd hello

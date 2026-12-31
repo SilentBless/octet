@@ -4,11 +4,13 @@ namespace octet
 @derive(Copy)
 priv struct Input<Fields> {}
 
-priv trait Reader {
+/// Implemented by `@derive(octet.Embedded)` views and `@derive(octet.Choice)` enums.
+pub trait Reader {
     fn read(src: [u8]) -> (Self, u64) from {src} fails { Error }
 }
 
-priv trait Writer {
+/// Implemented by `@derive(octet.Embedded)` field records and `@derive(octet.Choice)` enums.
+pub trait Writer {
     fn size(value: Self) -> u64 fails { Error }
     fn write(mut dst: [u8], value: Self) -> u64 fails { Error }
 }
@@ -48,11 +50,28 @@ priv fn sibling(items: Vec<std.meta.Item>, path: str) -> std.meta.Def fails { st
     fail invalid(path, "missing generated function")
 }
 
+priv fn emit_seq_accessors(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema,
+                           name: str, elem_ty: std.meta.Ty, view_def: std.meta.Def) fails { std.meta.Refused } {
+    let seq_def = std.meta.declared_use(s, "octet.Seq")?
+    let iter_def = std.meta.declared_use(s, "octet.SeqIter")?
+    let seq_ty = std.meta.push_ty(mut b, .Named { def: seq_def, args: [elem_ty] })
+    let iter_ty = std.meta.push_ty(mut b, .Named { def: iter_def, args: [elem_ty] })
+    let size_ty = std.meta.u64_ty(mut b)
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let at_call = std.meta.fn_call(mut b, view_def, [std.meta.read_arg(quote { Seq.slice_at($p0, $p1)? })])
+    items.push(method("${name}.at", [param("seq", seq_ty, .Read), param("index", size_ty, .Read)], elem_ty, quote { $at_call? }))
+    let next_call = std.meta.fn_call(mut b, view_def, [std.meta.read_arg(quote { SeqIter.next_bytes(mut $p0)? })])
+    items.push(method("${name}.next", [param("iter", iter_ty, .Inout)], elem_ty, quote { $next_call? }))
+}
+
 priv fn embed(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, s: std.meta.Schema,
               name: str, view: std.meta.Ty, input: std.meta.Ty) fails { std.meta.Refused } {
     let read = sibling(items, "${name}.read")?
+    let exact_view = sibling(items, "${name}.view")?
     let size = sibling(items, "${name}.size")?
     let write = sibling(items, "${name}.encode")?
+    emit_seq_accessors(mut b, mut items, s, name, view, exact_view)?
     let first = std.meta.param(mut b, 0)
     let second = std.meta.param(mut b, 1)
     let decode = nested_read(mut b, read, [std.meta.read_arg(first)])
@@ -80,6 +99,27 @@ priv fn layout_input(s: std.meta.Schema, shape: std.meta.DefShape) -> Option<(st
     if args.len() != 1 || (info.path != "octet.Input" && info.generic_path != "octet.Input") { return .None }
     let kind = if fields[1].name == "embedded" { Child.Embedded } else { Child.Layout }
     .Some((args[0], kind))
+}
+
+priv fn seq_element_types(s: std.meta.Schema, field_name: str, elem_ty: std.meta.Ty) -> (std.meta.Ty, std.meta.Ty) fails { std.meta.Refused } {
+    let .Named { def, args } = std.meta.ty_node(s, elem_ty) else {
+        fail invalid(field_name, "expected a byte slice, multi-byte scalar slice, Embedded View slice, or Choice slice")
+    }
+    if !args.is_empty() {
+        fail invalid(field_name, "sequence elements cannot be generic")
+    }
+    let info = std.meta.def_info(s, def)
+    if info.shape is .Enum { .. } {
+        return (elem_ty, elem_ty)
+    }
+    if layout_input(s, info.shape) is .Some((input, kind)) {
+        if kind is .Layout {
+            let child = info.path.strip_suffix(".View") ?? "Child"
+            fail invalid(field_name, "use @derive(octet.Embedded) on ${child} to embed [${child}.View]")
+        }
+        return (input, elem_ty)
+    }
+    fail invalid(field_name, "expected a byte slice, multi-byte scalar slice, Embedded View slice, or Choice slice")
 }
 
 priv fn binding_args(s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64,
@@ -167,8 +207,8 @@ priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.O
         if field.name != "binding" { continue }
         let .Named { def: binding, args } = std.meta.ty_node(s, field.ty) else { break }
         let info = std.meta.def_info(s, binding)
-        if info.path != "octet.Binding" && info.generic_path != "octet.Binding" { break }
-        if args.len() != 3 { break }
+        if info.path != "octet.Input" && info.path != "octet.Binding" && info.generic_path != "octet.Binding" { break }
+        if (info.path != "octet.Binding" && info.generic_path != "octet.Binding") || args.len() != 3 { break }
         let contract = std.meta.declared_use(s, "octet.Codec")?
         let .Named { def: error, .. } = std.meta.ty_node(s, args[2]) else { fail invalid(name, "expected an enum error") }
         let cause = std.meta.def_info(s, error)
@@ -179,6 +219,7 @@ priv fn adapter(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.O
         let builtin_varint = codec.path == "octet.Uleb128"
             || codec.path == "octet.Sleb128"
             || codec.path == "octet.ZigZag"
+            || codec.path == "octet.Varint62"
         return Adapter { input: args[0], output: args[1], u64_codec, builtin_varint,
                          ops: .Trait { marker, raise, contract }, reports_need_more: native_error,
                          adds_external_errors: !native_error }

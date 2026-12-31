@@ -1,0 +1,214 @@
+namespace wire.sequences
+
+@derive(octet.Embedded)
+@octet.be
+service Extension {
+    fn id() -> u16
+    @octet.length_of(data) fn data_len() -> u16
+    fn data() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+service HandshakeOffer {
+    @octet.constant(value: 0x0303) fn version() -> u16
+    @octet.length_of(suites, min: 2, limit: 16) fn suites_bytes() -> u16
+    fn suites() -> [u16]
+    @octet.length_of(extensions) fn extensions_bytes() -> u16
+    fn extensions() -> [Extension.View]
+}
+
+@derive(octet.Embedded)
+@octet.be
+service Question {
+    @octet.length_of(name, min: 1, limit: 63) fn name_len() -> u8
+    fn name() -> [u8]
+    fn qtype() -> u16
+}
+
+@derive(octet.Layout)
+@octet.be
+service QueryPacket {
+    fn tx_id() -> u16
+    @octet.count_of(questions, min: 1, limit: 8) fn qdcount() -> u16
+    fn questions() -> [Question.View]
+    @octet.count_of(answers) fn ancount() -> u16
+    fn answers() -> [u32]
+}
+
+@derive(Copy, octet.Choice)
+@octet.Choice(be, tag_bytes: 1, length_bytes: 3)
+enum HandshakeFrame {
+    @octet.Choice(tag: 1) ClientHello([u8])
+    @octet.Choice(tag: 5) EndOfEarlyData
+    @octet.Choice(tag: 15) CertificateVerify(u16, [u8])
+    @octet.Choice(tag: 24) KeyUpdate(u8)
+    @octet.Choice(unknown) Unknown(u8, [u8])
+}
+
+@derive(octet.Layout)
+@octet.le
+service AudioChunk {
+    @octet.rest(min: 4, limit: 16) fn samples() -> [i16]
+    fn crc_tail() -> u16
+}
+
+@derive(octet.Layout)
+service VarintFrame {
+    fn stream_id() -> octet.Varint62
+    @octet.length_of(payload, min: 1, limit: 512) fn payload_len() -> octet.Varint62
+    fn payload() -> [u8]
+}
+
+test "Scalar slices and Embedded record sequences round-trip with zero heap allocations on read" {
+    let buf: Vec<u8> = Vec.new()
+    let written = HandshakeOffer.append(
+        mut buf,
+        suites: [0x1301u16, 0x1302u16, 0x1303u16],
+        extensions: [
+            .{ id: 0x0000u16, data: b"example.com" },
+            .{ id: 0x002bu16, data: b"\x02\x03\x04" },
+        ],
+    )?
+    assert written == 34
+
+    let before = std.perf.heap_allocs()
+    let view = HandshakeOffer.view(buf.view_of())?
+    assert view.suites_bytes() == 6
+    let suites = view.suites()
+    assert suites.len() == 3 && !suites.is_empty()
+    assert suites.at(0) == 0x1301 && suites.get(2) == .Some(0x1303) && suites.get(3) == .None
+    assert suites.contains(0x1302) && !suites.contains(0x002f)
+
+    let exts = view.extensions()
+    assert exts.len() == 2
+    let seen = 0u64
+    exts.for_each { e =>
+        if seen == 0 {
+            assert e.id() == 0 && std.slice.eq(e.data(), b"example.com")
+        } else {
+            assert e.id() == 0x002b && std.slice.eq(e.data(), b"\x02\x03\x04")
+        }
+        seen += 1
+    }?
+    assert seen == 2
+    let it = exts.iter()
+    let e0 = Extension.next(mut it)?
+    assert e0.id() == 0
+    let e1 = Extension.at(exts, 1)?
+    assert e1.id() == 0x002b && std.slice.eq(e1.data(), b"\x02\x03\x04")
+    assert std.perf.heap_allocs() == before
+
+    assert suites.to_vec().eq([0x1301u16, 0x1302u16, 0x1303u16])
+}
+
+test "length_of min and odd scalar byte lengths fail closed on read and write" {
+    let dst = [0u8; 32]
+    assert (try HandshakeOffer.encode(mut dst, suites: [], extensions: [])) is .Err(.InvalidLength { .. })
+
+    // Odd byte count (3) for [u16] suites must fail with InvalidLength.
+    let malformed = b"\x03\x03\x00\x03\x13\x01\x00\x00\x00"
+    assert (try HandshakeOffer.view(malformed)) is .Err(.InvalidLength { at: 4 })
+
+    // Under-minimum byte count (0 < min 2) fails at the length controller offset (2).
+    let zero_suites = b"\x03\x03\x00\x00\x00\x00"
+    assert (try HandshakeOffer.view(zero_suites)) is .Err(.InvalidLength { at: 2 })
+}
+
+test "count_of drives both variable-width record sequences and endian scalar slices" {
+    let out: Vec<u8> = Vec.new()
+    let _ = QueryPacket.append(
+        mut out,
+        tx_id: 0xbeef,
+        questions: [
+            .{ name: b"blood-lang.org", qtype: 1 },
+            .{ name: b"api.blood-lang.org", qtype: 28 },
+        ],
+        answers: [0x7f00_0001u32, 0x0808_0808u32],
+    )?
+
+    let before = std.perf.heap_allocs()
+    let pkt = QueryPacket.view(out.view_of())?
+    assert pkt.tx_id() == 0xbeef
+    assert pkt.qdcount() == 2 && pkt.questions().len() == 2
+    assert pkt.ancount() == 2 && pkt.answers().len() == 2
+    let q1 = Question.at(pkt.questions(), 1)?
+    assert std.slice.eq(q1.name(), b"api.blood-lang.org") && q1.qtype() == 28
+    assert pkt.answers().at(0) == 0x7f00_0001 && pkt.answers().at(1) == 0x0808_0808
+    assert std.perf.heap_allocs() == before
+
+    // Empty questions violates min: 1 on count_of.
+    assert (try QueryPacket.size(tx_id: 1, questions: [], answers: [])) is .Err(.InvalidLength { .. })
+}
+
+test "Choice supports 24-bit length_bytes, fixed+slice variants, and append" {
+    let stream: Vec<u8> = Vec.new()
+    let n1 = HandshakeFrame.append(mut stream, .ClientHello(b"hello"))?
+    let n2 = HandshakeFrame.append(mut stream, .EndOfEarlyData)?
+    let n3 = HandshakeFrame.append(mut stream, .CertificateVerify(0x0807, b"sig64"))?
+    let n4 = HandshakeFrame.append(mut stream, .KeyUpdate(1))?
+    let n5 = HandshakeFrame.append(mut stream, .Unknown(99, b"ext"))?
+    assert n1 == 9 && n2 == 4 && n3 == 11 && n4 == 5 && n5 == 7
+
+    let at = 0u64
+    let raw = stream.view_of()
+    let f1 = HandshakeFrame.read_at(raw, mut at)?
+    let f2 = HandshakeFrame.read_at(raw, mut at)?
+    let f3 = HandshakeFrame.read_at(raw, mut at)?
+    let f4 = HandshakeFrame.read_at(raw, mut at)?
+    let f5 = HandshakeFrame.read_at(raw, mut at)?
+    assert at == raw.len()
+    let .ClientHello(ch) = f1 else { assert false; return }
+    assert std.slice.eq(ch, b"hello")
+    assert f2 is .EndOfEarlyData
+    let .CertificateVerify(scheme, sig) = f3 else { assert false; return }
+    assert scheme == 0x0807 && std.slice.eq(sig, b"sig64")
+    assert f4 is .KeyUpdate(1)
+    let .Unknown(tag, body) = f5 else { assert false; return }
+    assert tag == 99 && std.slice.eq(body, b"ext")
+
+    // EndOfEarlyData with non-zero U24 length and CertificateVerify shorter than 2-byte scheme fail closed.
+    assert (try HandshakeFrame.view(b"\x05\x00\x00\x01\x00")) is .Err(.InvalidLength { at: 1 })
+    assert (try HandshakeFrame.view(b"\x0f\x00\x00\x01\x08")) is .Err(.InvalidLength { at: 1 })
+    assert (try HandshakeFrame.read(b"\x01\x00\x00\x05hel")) is .Err(.NeedMore { at: 7, missing: 2 })
+}
+
+test "Little-endian rest scalar slice enforces min and limit before fixed trailer" {
+    let dst = [0u8; 16]
+    let view = AudioChunk.write(mut dst, samples: [-1i16, 258i16, -30000i16], crc_tail: 0x1234)?
+    assert view.samples().len() == 3
+    assert view.samples().at(0) == -1 && view.samples().at(1) == 258 && view.samples().at(2) == -30000
+    assert view.crc_tail() == 0x1234
+
+    // 1 sample = 2 bytes < min: 4 bytes
+    assert (try AudioChunk.write(mut dst, samples: [1i16], crc_tail: 0)) is .Err(.InvalidLength { .. })
+}
+
+test "Built-in Varint62 encodes boundaries, reports exact missing bytes, and drives length_of" {
+    let cases = [
+        (0u64, 1u64),
+        (63u64, 1u64),
+        (64u64, 2u64),
+        (16383u64, 2u64),
+        (16384u64, 4u64),
+        (1073741823u64, 4u64),
+        (1073741824u64, 8u64),
+        (octet.VARINT62_MAX, 8u64),
+    ]
+    let buf = [0u8; 8]
+    for (val, expected_w) in cases {
+        assert octet.Varint62.size(val)? == expected_w
+        let w = octet.Varint62.write(mut buf, val)?
+        assert w == expected_w
+        let (got, used) = octet.Varint62.read(buf[..w])?
+        assert got == val && used == expected_w
+    }
+    assert octet.Varint62.size(octet.VARINT62_MAX + 1) is .Err(.Overflow)
+    assert octet.Varint62.read(b"\xc0\x00\x00") is .Err(.NeedMore { at: 3, missing: 5 })
+
+    let packet: Vec<u8> = Vec.new()
+    let _ = VarintFrame.append(mut packet, stream_id: 100, payload: b"quic")?
+    let parsed = VarintFrame.view(packet.view_of())?
+    assert parsed.stream_id() == 100 && parsed.payload_len() == 4 && std.slice.eq(parsed.payload(), b"quic")
+    assert (try VarintFrame.append(mut packet, stream_id: 0, payload: b"")) is .Err(.InvalidLength { .. })
+}

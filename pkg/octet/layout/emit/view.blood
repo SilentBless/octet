@@ -10,7 +10,12 @@ priv fn input_fields(p: Plan, skip: Option<u64>) -> Vec<std.meta.StructField> {
         let f = p.fields[i]
         if !(f.role is .Input) { continue }
         if skip is .Some(index) && i == index { continue }
-        let ty = if f.shape is .Encoded(a) { a.input } else { f.ty }
+        let ty = match f.shape {
+            .Encoded(a) => a.input
+            .ScalarSlice { input_slice_ty, .. } => input_slice_ty
+            .RecordSeq { input_slice_ty, .. } => input_slice_ty
+            _ => f.ty
+        }
         fields.push(std.meta.StructField { name: f.name.clone(), ty })
     }
     fields
@@ -25,6 +30,8 @@ priv fn records(mut b: std.meta.Builder, p: Plan, t: Types) -> Vec<std.meta.Item
     for i in p.dynamic {
         if p.fields[i].shape is .Encoded(a) {
             members.push(std.meta.StructField { name: "value${i}", ty: a.output, private: true })
+        } else if p.fields[i].shape is .RecordSeq { .. } {
+            members.push(std.meta.StructField { name: "count${i}", ty: t.size, private: true })
         }
         if i != p.dynamic[p.dynamic.len() - 1] {
             members.push(std.meta.StructField { name: "end${i}", ty: t.size, private: true })
@@ -82,14 +89,28 @@ priv fn edges(mut b: std.meta.Builder, p: Plan, view: Option<std.meta.Expr>) -> 
     Edges { at, end }
 }
 
-priv fn fetch(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.meta.Expr, end: std.meta.Expr) -> std.meta.Expr {
-    let .Number(kind) = f.shape else { return slice(mut b, raw, at, end) }
-    if f.bits == 0 { return load_scalar(mut b, kind, f.big, raw, at) }
-    let bytes = std.meta.u64_lit(mut b, f.group_bytes)
-    let big = if f.big { quote { true } } else { quote { false } }
-    let shift = std.meta.u64_lit(mut b, f.shift)
-    let mask = std.meta.u64_lit(mut b, max_value(f))
-    narrow(mut b, kind, quote { extract_bits($raw, $at, $bytes, $big, $shift, $mask) })
+priv fn fetch(mut b: std.meta.Builder, f: Field, t: Types, raw: std.meta.Expr, at: std.meta.Expr, end: std.meta.Expr, seq_count: Option<std.meta.Expr>) -> std.meta.Expr {
+    match f.shape {
+        .Number(kind) => {
+            if f.bits == 0 { return load_scalar(mut b, kind, f.big, raw, at) }
+            let bytes = std.meta.u64_lit(mut b, f.group_bytes)
+            let big = if f.big { quote { true } } else { quote { false } }
+            let shift = std.meta.u64_lit(mut b, f.shift)
+            let mask = std.meta.u64_lit(mut b, max_value(f))
+            narrow(mut b, kind, quote { extract_bits($raw, $at, $bytes, $big, $shift, $mask) })
+        }
+        .ScalarSlice { .. } => {
+            let span = slice(mut b, raw, at, end)
+            let big = std.meta.bool_lit(mut b, f.big)
+            quote { make_word_slice($span, $big) }
+        }
+        .RecordSeq { .. } => {
+            let span = slice(mut b, raw, at, end)
+            let count = seq_count ?? std.meta.u64_lit(mut b, 0)
+            quote { make_seq($span, $count) }
+        }
+        _ => slice(mut b, raw, at, end)
+    }
 }
 
 priv fn decoded_value(mut b: std.meta.Builder, i: u64) -> std.meta.Expr {
@@ -112,6 +133,14 @@ priv fn as_view(mut b: std.meta.Builder, p: Plan, t: Types, raw: std.meta.Expr, 
                 write_arg(mut b, fields, f, i)
             } else { decoded_value(mut b, i) }
             init.push(std.meta.FieldInit { name: "value${i}", value })
+        } else if f.shape is .RecordSeq { .. } {
+            let count = if written is .Some(fields) {
+                let arg = write_arg(mut b, fields, f, i)
+                quote { $arg.len }
+            } else {
+                std.meta.local(mut b, "count${i}")
+            }
+            init.push(std.meta.FieldInit { name: "count${i}", value: count })
         }
         if i != p.dynamic[p.dynamic.len() - 1] { init.push(std.meta.FieldInit { name: "end${i}", value: e.at[i + 1] }) }
     }
@@ -128,7 +157,12 @@ priv fn getters(mut b: std.meta.Builder, mut items: Vec<std.meta.Item>, p: Plan,
         let value = if f.shape is .Encoded(_) {
             std.meta.field_expr(mut b, v, "value${i}")
         } else {
-            fetch(mut b, f, raw, e.at[i], e.at[i + 1])
+            let seq_count: Option<std.meta.Expr> = if f.shape is .RecordSeq { .. } {
+                .Some(std.meta.field_expr(mut b, v, "count${i}"))
+            } else {
+                .None
+            }
+            fetch(mut b, f, t, raw, e.at[i], e.at[i + 1], seq_count)
         }
         items.push(method("${p.name}.View.${f.name}", [param("view", t.view, .Read)], f.ty, value))
     }

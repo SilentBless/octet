@@ -110,3 +110,54 @@ impl Codec<i64, i64, Error> for ZigZag {
         .Ok((bind.unzigzag(bits), consumed))
     }
 }
+
+/// Maximum value representable by a 62-bit two-bit-prefix integer (`2^62 - 1`).
+pub const VARINT62_MAX: u64 = 0x3fff_ffff_ffff_ffff
+
+/// Big-endian 62-bit unsigned integer whose top two bits store `log2(width)` (`1`, `2`, `4`, or `8` bytes).
+/// Writes the minimal width and accepts any valid 1/2/4/8-byte encoding on read.
+@derive(Copy)
+pub struct Varint62 {
+    priv binding: octet.Binding<u64, u64, Error>,
+}
+
+pub fn Varint62.decode(src: [u8]) -> Result<(u64, u64), Error> {
+    Varint62.read(src)
+}
+
+impl Codec<u64, u64, Error> for Varint62 {
+    fn size(value: u64) -> Result<u64, Error> {
+        if value <= 63 { return .Ok(1) }
+        if value <= 16383 { return .Ok(2) }
+        if value <= 1073741823 { return .Ok(4) }
+        if value <= VARINT62_MAX { return .Ok(8) }
+        .Err(.Overflow)
+    }
+
+    fn write(mut dst: [u8], value: u64) -> Result<u64, Error> {
+        let width = Varint62.size(value)?
+        if dst.len() < width { return .Err(.NoSpace { required: width }) }
+        match width {
+            1 => dst[0] = value.to_u8(),
+            2 => std.bytes.store_u16_be_slice(mut dst, 0, (value | 0x4000).to_u16()),
+            4 => std.bytes.store_u32_be_slice(mut dst, 0, (value | 0x8000_0000).to_u32()),
+            _ => std.bytes.store_u64_be_slice(mut dst, 0, value | 0xc000_0000_0000_0000),
+        }
+        .Ok(width)
+    }
+
+    fn read(src: [u8]) -> Result<(u64, u64), Error> {
+        if src.len() == 0 { return .Err(.NeedMore { at: 0, missing: 1 }) }
+        let width = 1u64 << (src[0] >> 6).to_u64()
+        if src.len() < width {
+            return .Err(.NeedMore { at: src.len(), missing: width - src.len() })
+        }
+        let value = match width {
+            1 => (src[0] & 0x3f).to_u64(),
+            2 => (std.bytes.load_u16_be(src, 0) & 0x3fff).to_u64(),
+            4 => (std.bytes.load_u32_be(src, 0) & 0x3fff_ffff).to_u64(),
+            _ => std.bytes.load_u64_be(src, 0) & VARINT62_MAX,
+        }
+        .Ok((value, width))
+    }
+}

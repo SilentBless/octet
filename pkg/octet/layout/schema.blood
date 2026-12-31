@@ -7,7 +7,8 @@ priv enum Order { Unset, Big, Little }
 priv enum Role {
     Input
     Constant(u64)
-    Length { target: u64, unit: u64, bias: u64 }
+    Length { target: u64, unit: u64, bias: u64, count_mode: bool, unit_explicit: bool }
+    RecordCount { target: u64, bias: u64 }
     Total
     Computed
 }
@@ -17,6 +18,8 @@ priv enum Shape {
     Number(std.meta.Scalar)
     Bytes
     Body
+    ScalarSlice { input_slice_ty: std.meta.Ty, elem_ty: std.meta.Ty, elem_width: u64 }
+    RecordSeq { input_slice_ty: std.meta.Ty, elem_input: std.meta.Ty, elem_output: std.meta.Ty }
     Encoded(Adapter)
 }
 
@@ -37,6 +40,7 @@ priv struct Field {
     big: bool = false
     role: Role = .Input
     sizing: Sizing = .None
+    min: u64 = 0
     limit: u64 = std.u64.MAX
     validator: Option<std.meta.Def> = .None
     bits: u64 = 0
@@ -54,7 +58,7 @@ priv struct Plan {
 }
 
 priv fn dynamic(f: Field) -> bool {
-    f.shape is .Body | .Encoded(_)
+    f.shape is .Body | .ScalarSlice { .. } | .RecordSeq { .. } | .Encoded(_)
 }
 
 priv fn byte_order(name: str, current: Order, path: str, attr: std.meta.Attr) -> Order fails { std.meta.Refused } {
@@ -74,6 +78,7 @@ priv fn length_role(mut f: Field, ops: Vec<std.meta.OpSig>, index: u64,
                     args: Vec<std.meta.AttrArg>, count: bool) fails { std.meta.Refused } {
     let target: Option<u64> = .None
     let unit = 1u64
+    let unit_explicit = false
     let bias = 0u64
     for a in args {
         if flag(a) {
@@ -87,14 +92,34 @@ priv fn length_role(mut f: Field, ops: Vec<std.meta.OpSig>, index: u64,
         let .Int { value } = a.value else { fail invalid(f.name, "expected a field name or integer option") }
         if value < 0 { fail invalid(f.name, "negative ${a.key}") }
         if a.key == "limit" { f.limit = value.to_u64() }
+        else if a.key == "min" { f.min = value.to_u64() }
         else if count && a.key == "bias" { bias = value.to_u64() }
         else if count && a.key == "unit" {
             if value == 0 { fail invalid(f.name, "element width must be positive") }
             unit = value.to_u64()
+            unit_explicit = true
         } else { fail invalid(f.name, "unknown length option ${a.key}") }
     }
     let .Some(i) = target else { fail invalid(f.name, "missing length target") }
-    set_role(mut f, .Length { target: i, unit, bias })?
+    set_role(mut f, .Length { target: i, unit, bias, count_mode: count, unit_explicit })?
+}
+
+priv fn rest_options(mut f: Field, args: Vec<std.meta.AttrArg>) fails { std.meta.Refused } {
+    let saw_min = false
+    let saw_limit = false
+    for a in args {
+        let .Int { value } = a.value else { fail invalid(f.name, "expected a nonnegative integer option") }
+        if value < 0 { fail invalid(f.name, "negative ${a.key}") }
+        if a.key == "limit" && !saw_limit {
+            f.limit = value.to_u64()
+            saw_limit = true
+        } else if a.key == "min" && !saw_min {
+            f.min = value.to_u64()
+            saw_min = true
+        } else {
+            fail invalid(f.name, "expected min and/or limit on rest")
+        }
+    }
 }
 
 priv fn set_role(mut field: Field, role: Role) fails { std.meta.Refused } {
@@ -103,7 +128,7 @@ priv fn set_role(mut field: Field, role: Role) fails { std.meta.Refused } {
         field.role = role
         return
     }
-    if !(role is .Length { .. }) { fail invalid(field.name, "expected an unsigned integer") }
+    if !(role is .Length { .. } || role is .RecordCount { .. }) { fail invalid(field.name, "expected an unsigned integer") }
     if !(field.shape is .Encoded(a) && a.u64_codec) {
         fail invalid(field.name, "expected an unsigned integer or u64 codec")
     }
@@ -114,6 +139,17 @@ priv fn integer_arg(name: str, args: Vec<std.meta.AttrArg>, key: str) -> u64 fai
     let n = std.meta.attr_int(args, key, -1)?
     if args.len() != 1 || n < 0 { fail invalid(name, "expected one nonnegative integer argument") }
     n.to_u64()
+}
+
+priv fn needs_byte_order(f: Field) -> bool {
+    if f.shape is .ScalarSlice { .. } { return true }
+    if f.shape is .Number(_) && f.bits == 0 && f.width > 1 { return true }
+    f.subword
+}
+
+priv fn accepts_byte_order(f: Field) -> bool {
+    if f.shape is .ScalarSlice { .. } { return true }
+    (f.shape is .Number(_)) && (f.width >= 2 || f.bits != 0)
 }
 
 priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, index: u64,
@@ -137,9 +173,11 @@ priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i
                 f.bits = bits
             }
             "octet.rest" => {
-                if !(f.shape is .Body) { fail invalid(f.name, "rest requires a byte slice") }
+                if !(f.shape is .Body | .ScalarSlice { .. } | .RecordSeq { .. }) {
+                    fail invalid(f.name, "rest requires a byte, scalar, or record slice")
+                }
                 if !(f.sizing is .None) { fail invalid(f.name, "duplicate slice sizing") }
-                if !a.args.is_empty() { f.limit = integer_arg(f.name, a.args, "limit")? }
+                rest_options(mut f, a.args)?
                 f.sizing = .Rest
             }
             "octet.constant" => set_role(mut f, .Constant(integer_arg(f.name, a.args, "value")?))?
@@ -165,26 +203,25 @@ priv fn attributes(mut f: Field, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i
             _ => fail invalid(f.name, "unrecognized layout attribute")
         }
     }
-    if !(order is .Unset) && (!(f.shape is .Number(_)) || (f.width < 2 && f.bits == 0)) {
-        fail invalid(f.name, "byte order requires a multi-byte scalar or bit field")
+    if !(order is .Unset) && !accepts_byte_order(f) {
+        fail invalid(f.name, "byte order requires a multi-byte scalar, scalar slice, or bit field")
     }
     if order is .Unset { order = default_order }
-    if f.shape is .Number(_) && f.bits == 0 && f.width > 1 && order is .Unset { fail invalid(f.name, "missing byte order") }
-    if f.subword && order is .Unset { fail invalid(f.name, "missing byte order") }
+    if needs_byte_order(f) && order is .Unset { fail invalid(f.name, "missing byte order") }
     f.order = order
     f.big = order is .Big
     if f.validator is .Some(_) && !(f.role is .Input) { fail invalid(f.name, "validate an input, not a derived field") }
 }
 
 priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.OpSig>, i: u64,
-                 order: Order, bytes: std.meta.Ty, mut patches: Vec<Calculation>) -> Field fails { std.meta.Refused } {
+                 order: Order, t: Types, mut patches: Vec<Calculation>) -> Field fails { std.meta.Refused } {
     let op = ops[i]
     let sig = op.sig
     if sig.params.len() != 0 || sig.fails.len() != 0 || op.symbol is .Some(_) {
         fail invalid(sig.name, "fields must be infallible zero-argument getters")
     }
     if sig.name == "bytes" { fail invalid(sig.name, "bytes is reserved for the complete wire image") }
-    let f = Field { name: sig.name.clone(), ty: bytes, shape: .Body, width: 0 }
+    let f = Field { name: sig.name.clone(), ty: t.bytes, shape: .Body, width: 0 }
     match std.meta.ty_node(s, sig.return_type) {
         .Scalar { kind } => {
             f.width = scalar_width(kind)
@@ -198,7 +235,21 @@ priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.
             f.width = len.to_u64()
         }
         .Slice { elem } => {
-            if !(std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }) { fail invalid(f.name, "expected a byte slice") }
+            match std.meta.ty_node(s, elem) {
+                .Scalar { kind: .U8 } => {}
+                .Scalar { kind } => {
+                    let elem_width = scalar_width(kind)
+                    if elem_width < 2 { fail invalid(f.name, "unsupported scalar slice element") }
+                    f.ty = std.meta.push_ty(mut b, .Named { def: t.slice_def, args: [elem] })
+                    f.shape = .ScalarSlice { input_slice_ty: sig.return_type, elem_ty: elem, elem_width }
+                }
+                _ => {
+                    let (elem_input, elem_output) = seq_element_types(s, f.name, elem)?
+                    let input_slice_ty = std.meta.push_ty(mut b, .Slice { elem: elem_input })
+                    f.ty = std.meta.push_ty(mut b, .Named { def: t.seq_def, args: [elem_output] })
+                    f.shape = .RecordSeq { input_slice_ty, elem_input, elem_output }
+                }
+            }
         }
         .Named { def, args } => {
             let path = std.meta.def_info(s, def).path
@@ -225,7 +276,9 @@ priv fn describe(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.
         _ => fail invalid(f.name, "unsupported field type")
     }
     attributes(mut f, s, ops, i, order, mut patches)?
-    if f.shape is .Encoded(_) && f.validator is .Some(_) { fail invalid(f.name, "validate encoded values inside their codec") }
+    if (f.shape is .Encoded(_) || f.shape is .RecordSeq { .. }) && f.validator is .Some(_) {
+        fail invalid(f.name, "validate encoded values inside their codec or element layout")
+    }
     f
 }
 
@@ -292,13 +345,15 @@ priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, minimum: u64) -> Option
         }
         if f.limit != std.u64.MAX && f.limit > max { fail invalid(f.name, "limit exceeds field width") }
         let limit = std.num.min(f.limit, max)
+        if f.min > limit { fail invalid(f.name, "min exceeds field limit") }
         if f.role is .Total {
             if total is .Some(_) { fail invalid(f.name, "duplicate total length") }
             if minimum > limit { fail invalid(f.name, "minimum frame size exceeds total length limit") }
             total = .Some(i)
         }
-        if f.role is .Length { target, bias, unit } {
+        if f.role is .Length { target, bias, unit, count_mode, unit_explicit } {
             if bias > limit { fail invalid(f.name, "count bias exceeds field limit") }
+            if f.min != 0 && f.min < bias { fail invalid(f.name, "min is below count bias") }
             if !(fields[target].sizing is .None) { fail invalid(f.name, "duplicate length controller") }
             if !dynamic(fields[target]) { fail invalid(f.name, "expected a variable-length target") }
             if is_varint(fields[target]) && (bias == limit || unit > 10) {
@@ -307,19 +362,28 @@ priv fn link(mut fields: Vec<Field>, variable: Vec<u64>, minimum: u64) -> Option
             if dynamic(f) && !(fields[target].role is .Input) {
                 fail invalid(f.name, "a variable prefix must measure an input field")
             }
+            if count_mode && fields[target].shape is .ScalarSlice { elem_width, .. } && !unit_explicit {
+                fields[i].role = .Length { target, unit: elem_width, bias, count_mode, unit_explicit }
+            } else if count_mode && fields[target].shape is .RecordSeq { .. } {
+                if unit_explicit && unit != 1 {
+                    fail invalid(f.name, "unit on record sequences must be 1")
+                }
+                fields[i].role = .RecordCount { target, bias }
+            }
             fields[target].sizing = .Controller(i)
         }
         fields[i].limit = limit
     }
     for i in variable {
         if fields[i].sizing is .Rest {
+            if fields[i].min > fields[i].limit { fail invalid(fields[i].name, "min exceeds field limit") }
             if total is .Some(_) { fail invalid(fields[i].name, "rest conflicts with total_length") }
             if i != variable[variable.len() - 1] { fail invalid(fields[i].name, "rest must be the last variable field") }
             continue
         }
         if fields[i].shape is .Encoded(_) { continue }
         if fields[i].sizing is .Controller(_) { continue }
-        let .Some(index) = total else { fail invalid(fields[i].name, "byte slice has no length") }
+        let .Some(index) = total else { fail invalid(fields[i].name, "slice has no length") }
         if index >= i || i != variable[variable.len() - 1] { fail invalid(fields[i].name, "ambiguous body length") }
         fields[i].sizing = .Controller(index)
     }
@@ -334,7 +398,7 @@ priv fn only_octet_error(s: std.meta.Schema, fn_def: std.meta.Def) -> bool {
     true
 }
 
-priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty, embedded: bool) -> Plan fails { std.meta.Refused } {
+priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, t: Types, embedded: bool) -> Plan fails { std.meta.Refused } {
     let target = std.meta.def_info(s, s.target)
     let .Service { ops, mounts, attrs, .. } = target.shape else { fail invalid("", "declare a service of field getters") }
     if ops.len() == 0 || mounts.len() != 0 { fail invalid("", "expected fields without mounts") }
@@ -344,7 +408,7 @@ priv fn plan(mut b: std.meta.Builder, s: std.meta.Schema, bytes: std.meta.Ty, em
     }
     let fields = Vec.with_capacity<Field>(ops.len())
     let pending: Vec<Calculation> = []
-    for i in 0..ops.len() { fields.push(describe(mut b, s, ops, i, order, bytes, mut pending)?) }
+    for i in 0..ops.len() { fields.push(describe(mut b, s, ops, i, order, t, mut pending)?) }
     pack(mut fields)?
     let fixed = 0u64
     let varints = 0u64

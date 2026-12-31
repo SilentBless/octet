@@ -1,16 +1,18 @@
 namespace octet
 
 /// Choose `le` or `be` on the enum and assign each variant an explicit tag (`tag_bytes`: 1, 2 or 4).
-/// `framed` adds one byte of payload length after the tag. A framed enum may
+/// `framed` adds a 1-byte payload length after the tag, or set `length_bytes` (`1`, `2`, `3`, or `4`)
+/// for wider length prefixes (including 3-byte `U24` frames).
+/// In a framed Choice, known variants may end with a trailing `[u8]` slice, and the enum may
 /// declare one `unknown` variant `(Tag, [u8])` to borrow unrecognized payloads.
-/// `read` returns the unused suffix. `view` requires an exact match.
+/// `read` returns the unused suffix. `view` requires an exact match. `append` appends to a `Vec<u8>`.
 /// Pass `decode` directly to `choice.walk` for a `Result` with the value and consumed width.
-/// Other layouts can use the enum directly as a field type.
-/// Only `write` validates that a manually constructed unknown value has a representable wire format.
+/// Other layouts can use the enum directly as a field type or `[Choice]` sequence element.
 @deriver(derive_choice, attrs: ChoiceAttrs,
-    uses: [octet.Error, std.Result, Reader, Writer],
+    uses: [octet.Error, std.Result, std.Vec, Reader, Writer, Seq, SeqIter],
     outputs: ["fn {T}.read", "fn {T}.decode", "fn {T}.view", "fn {T}.write", "fn {T}.size",
-              "fn {T}.read_at", "impl Reader for {T}", "impl Writer for {T}"])
+              "fn {T}.read_at", "fn {T}.append", "fn {T}.at", "fn {T}.next",
+              "impl Reader for {T}", "impl Writer for {T}"])
 pub trait Choice {}
 
 @derive(Copy)
@@ -19,6 +21,7 @@ pub struct ChoiceAttrs {
     be: bool = false
     framed: bool = false
     tag_bytes: i64 = 1
+    length_bytes: i64 = 0
     tag: i64 = -1
     unknown: bool = false
 }
@@ -29,6 +32,7 @@ priv enum CaseField {
     U24
     U48
     Bytes(u64)
+    TailSlice
 }
 
 priv struct Case {
@@ -36,12 +40,14 @@ priv struct Case {
     payload: Vec<CaseField>
     tag: u64
     width: u64
+    has_tail: bool
 }
 
 priv struct ChoiceSchema {
     name: str
     big: bool
-    framed: bool
+    frame_bytes: u64
+    max_frame: u64
     tag_bytes: u64
     cases: Vec<Case>
     unknown: Option<str>
@@ -61,10 +67,11 @@ priv fn case_field_width(item: CaseField) -> u64 {
         .U24 => 3
         .U48 => 6
         .Bytes(len) => len
+        .TailSlice => 0
     }
 }
 
-priv fn choice_field(s: std.meta.Schema, variant: str, ty: std.meta.Ty) -> CaseField fails { std.meta.Refused } {
+priv fn choice_field(s: std.meta.Schema, variant: str, ty: std.meta.Ty, allow_tail_slice: bool) -> CaseField fails { std.meta.Refused } {
     match std.meta.ty_node(s, ty) {
         .Scalar { kind } => {
             if scalar_width(kind) == 0 { fail invalid(variant, "expected a fixed-width scalar or byte array") }
@@ -76,26 +83,42 @@ priv fn choice_field(s: std.meta.Schema, variant: str, ty: std.meta.Ty) -> CaseF
             }
             .Bytes(len.to_u64())
         }
+        .Slice { elem } if allow_tail_slice => {
+            if !(std.meta.ty_node(s, elem) is .Scalar { kind: .U8 }) {
+                fail invalid(variant, "expected a [u8] trailing byte slice")
+            }
+            .TailSlice
+        }
         .Named { def, args } if args.is_empty() => {
             let path = std.meta.def_info(s, def).path
             if path == "octet.U24" { return .U24 }
             if path == "octet.U48" { return .U48 }
             fail invalid(variant, "expected a fixed-width scalar or byte array")
         }
-        _ => fail invalid(variant, "expected a fixed-width scalar or byte array")
+        _ => {
+            if allow_tail_slice {
+                fail invalid(variant, "expected a fixed-width scalar, byte array, or final [u8] slice")
+            }
+            fail invalid(variant, "expected a fixed-width scalar or byte array")
+        }
     }
 }
 
-priv fn choice_case(s: std.meta.Schema, v: std.meta.Variant, tag: u64, framed: bool) -> Case fails { std.meta.Refused } {
+priv fn choice_case(s: std.meta.Schema, v: std.meta.Variant, tag: u64, frame_bytes: u64, max_frame: u64) -> Case fails { std.meta.Refused } {
     let payload = Vec.with_capacity<CaseField>(v.fields.len())
     let width = 0u64
-    for f in v.fields {
-        let item = choice_field(s, v.name, f.ty)?
+    let has_tail = false
+    for i in 0..v.fields.len() {
+        let is_last = i + 1 == v.fields.len()
+        let item = choice_field(s, v.name, v.fields[i].ty, frame_bytes > 0 && is_last)?
+        if item is .TailSlice { has_tail = true }
         payload.push(item)
         width += case_field_width(item)
     }
-    if framed && width > 255 { fail invalid(v.name, "payload exceeds the one-byte frame length") }
-    Case { name: v.name.clone(), payload, tag, width }
+    if frame_bytes > 0 && width > max_frame {
+        fail invalid(v.name, "payload exceeds the frame length field capacity")
+    }
+    Case { name: v.name.clone(), payload, tag, width, has_tail }
 }
 
 priv fn is_unknown(s: std.meta.Schema, v: std.meta.Variant, tag_bytes: u64) -> bool {
@@ -119,6 +142,27 @@ priv fn choice_schema(s: std.meta.Schema) -> ChoiceSchema fails { std.meta.Refus
     let little = std.meta.attr_bool(attrs, "le")?
     let big = std.meta.attr_bool(attrs, "be")?
     let framed = std.meta.attr_bool(attrs, "framed")?
+    let raw_length_bytes = std.meta.attr_int(attrs, "length_bytes", 0)?
+    if raw_length_bytes < 0 || raw_length_bytes > 4 {
+        fail invalid("", "length_bytes must be 1, 2, 3 or 4")
+    }
+    if std.meta.has_attr(attrs, "framed")? && !framed && raw_length_bytes > 0 {
+        fail invalid("", "framed: false conflicts with length_bytes")
+    }
+    let frame_bytes = if raw_length_bytes > 0 {
+        raw_length_bytes.to_u64()
+    } else if framed {
+        1u64
+    } else {
+        0u64
+    }
+    let max_frame = if frame_bytes == 0 {
+        0u64
+    } else if frame_bytes == 4 {
+        0xffff_ffffu64
+    } else {
+        (1u64 << (8 * frame_bytes)) - 1
+    }
     let raw_tag_bytes = std.meta.attr_int(attrs, "tag_bytes", 1)?
     if raw_tag_bytes != 1 && raw_tag_bytes != 2 && raw_tag_bytes != 4 {
         fail invalid("", "tag_bytes must be 1, 2 or 4")
@@ -137,11 +181,12 @@ priv fn choice_schema(s: std.meta.Schema) -> ChoiceSchema fails { std.meta.Refus
             fail invalid(v.name, "expected a unit variant or positional payload")
         }
         if std.meta.attr_bool(v.attrs, "le")? || std.meta.attr_bool(v.attrs, "be")?
-            || std.meta.attr_bool(v.attrs, "framed")? || std.meta.has_attr(v.attrs, "tag_bytes")? {
-            fail invalid(v.name, "byte order, tag_bytes and framing belong on the enum")
+            || std.meta.attr_bool(v.attrs, "framed")? || std.meta.has_attr(v.attrs, "tag_bytes")?
+            || std.meta.has_attr(v.attrs, "length_bytes")? {
+            fail invalid(v.name, "byte order, tag_bytes, length_bytes and framing belong on the enum")
         }
         if std.meta.attr_bool(v.attrs, "unknown")? {
-            if !framed || std.meta.has_attr(v.attrs, "tag")? || unknown is .Some(_) || !is_unknown(s, v, tag_bytes) {
+            if frame_bytes == 0 || std.meta.has_attr(v.attrs, "tag")? || unknown is .Some(_) || !is_unknown(s, v, tag_bytes) {
                 fail invalid(v.name, "expected one untagged (tag, [u8]) fallback in a framed Choice")
             }
             unknown = .Some(v.name.clone())
@@ -155,11 +200,11 @@ priv fn choice_schema(s: std.meta.Schema) -> ChoiceSchema fails { std.meta.Refus
         for prev in cases {
             if prev.tag == u_tag { fail invalid(v.name, "duplicate tag") }
         }
-        cases.push(choice_case(s, v, u_tag, framed)?)
+        cases.push(choice_case(s, v, u_tag, frame_bytes, max_frame)?)
     }
     if cases.is_empty() && unknown is .None { fail invalid("", "Choice requires at least one variant") }
     if cases.len() == tag_space && unknown is .Some(name) {
         fail invalid(name, "all tags are assigned to known variants")
     }
-    ChoiceSchema { name: target.name.clone(), big, framed, tag_bytes, cases, unknown }
+    ChoiceSchema { name: target.name.clone(), big, frame_bytes, max_frame, tag_bytes, cases, unknown }
 }

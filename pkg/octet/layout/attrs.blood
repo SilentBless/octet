@@ -1,14 +1,15 @@
 namespace octet
 
 /// Declare zero-argument getters on a service in wire order. Set `@octet.be` or `@octet.le`
-/// on the service or on individual multi-byte scalars. Use `[u8; N]` for fixed bytes.
-/// For `[u8]`, use a preceding length field or `@octet.rest` to consume the bytes before a fixed suffix.
+/// on the service or on individual multi-byte scalars and scalar slices. Use `[u8; N]` for fixed bytes.
+/// For `[u8]`, multi-byte scalar slices (`[u16]`, `[u32]`, `[u64]`, etc.), and nested sequences
+/// (`[Child.View]` or `[MyChoice]`), use a preceding length/count field or `@octet.rest`.
 ///
 /// `read(src)` returns `(View, remaining)`. `view(src)` rejects trailing bytes.
 /// `read_at(src, mut at)` returns a view and advances the offset only on success.
 /// All three borrow the input. Call `bytes()` for the complete frame. Do not construct views by hand.
 ///
-/// Pass named inputs or a `Fields` value. Omit constants, lengths and computed fields.
+/// Pass named inputs or a `Fields` value. Omit constants, lengths, counts and computed fields.
 /// `size` measures without running validators. `write(mut dst, fields)` returns a borrowed view.
 /// `encode` returns the byte count without decoding the output. Either can leave partial bytes on error.
 /// `append` returns the number of bytes added to a vector and restores its length on error.
@@ -16,18 +17,19 @@ namespace octet
 /// For a child `View`, derive `Embedded` on the child if it fails only with `octet.Error`.
 /// Otherwise bind its methods with `@octet.nested`. Use `Choice` enums directly.
 /// Inspect generated types and errors with `blood show --expanded <qualified service name>`.
-@deriver(derive_layout, uses: [std.Vec, Codec, Input, Reader, Writer],
+@deriver(derive_layout, uses: [std.Vec, Codec, Input, Reader, Writer, Slice, Seq, SeqIter],
     outputs: ["struct {T}.Fields", "struct {T}.View", "fn {T}.View.{op}", "fn {T}.View.bytes",
               "fn {T}.size", "fn {T}.encode", "fn {T}.append",
               "fn {T}.view", "fn {T}.read", "fn {T}.read_at", "fn {T}.write"])
 pub trait Layout {}
 
-/// A layout that other layouts can use as `fn child() -> Child.View`.
+/// A layout that other layouts can use as `fn child() -> Child.View` or `fn items() -> [Child.View]`.
 /// Use instead of `Layout` when `read`, `encode` and `size` fail only with `octet.Error`.
-@deriver(derive_layout, uses: [std.Vec, Codec, Input, Reader, Writer],
+@deriver(derive_layout, uses: [std.Vec, Codec, Input, Reader, Writer, Slice, Seq, SeqIter],
     outputs: ["struct {T}.Fields", "struct {T}.View", "fn {T}.View.{op}", "fn {T}.View.bytes",
               "fn {T}.size", "fn {T}.encode", "fn {T}.append",
               "fn {T}.view", "fn {T}.read", "fn {T}.read_at", "fn {T}.write",
+              "fn {T}.at", "fn {T}.next",
               "impl Reader for {T}.View", "impl Writer for {T}.Fields"])
 pub trait Embedded {}
 
@@ -35,7 +37,7 @@ pub trait Embedded {}
 /// The prefix must have fixed width. The callback receives the available space minus the fixed suffix.
 /// Return the number of bytes filled. `write_with` returns the total frame size.
 /// The callback can change any byte in the offered slice, even beyond the returned count or on failure.
-@deriver(derive_fill, uses: [Codec, Reader, Writer],
+@deriver(derive_fill, uses: [Codec, Reader, Writer, Slice, Seq],
     outputs: ["struct {T}.Header", "fn {T}.write_with"])
 pub trait Fill {}
 
@@ -46,10 +48,11 @@ pub trait le {}
 pub trait bits {}
 
 /// Count wire bytes of a later field, including any codec prefix or padding.
-/// Use an unsigned integer or a `Codec<u64, u64, E>`. `limit` bounds the byte count on read and write.
+/// Use an unsigned integer or a `Codec<u64, u64, E>`. `min` and `limit` bound the byte count on read and write.
 pub trait length_of {}
 
-/// Store `bias + bytes / unit` and reject partial units. `limit` bounds the stored value.
+/// Store `bias + elements` (or `bias + bytes / unit`) and reject partial units.
+/// Automatically uses the element width for multi-byte scalar slices and counts records for `[Child.View]` / `[Choice]`.
 pub trait count_of {}
 
 /// Count the whole frame. The last variable slice can take the remainder before a fixed suffix.
@@ -78,7 +81,6 @@ pub trait except {}
 /// Cover all bytes before this field, including any earlier checksums.
 pub trait before_self {}
 
-@derive(Copy)
 priv struct Types {
     byte: std.meta.Ty
     bytes: std.meta.Ty
@@ -86,10 +88,12 @@ priv struct Types {
     input: std.meta.Ty
     view: std.meta.Ty
     link: std.meta.Def
+    slice_def: std.meta.Def
+    seq_def: std.meta.Def
     embedded: bool
 }
 
-priv fn base_types(mut b: std.meta.Builder, placeholder: std.meta.Def) -> Types {
+priv fn base_types(mut b: std.meta.Builder, s: std.meta.Schema, placeholder: std.meta.Def) -> Types fails { std.meta.Refused } {
     let byte = std.meta.push_ty(mut b, .Scalar { kind: .U8 })
     let size = std.meta.u64_ty(mut b)
     Types {
@@ -99,19 +103,21 @@ priv fn base_types(mut b: std.meta.Builder, placeholder: std.meta.Def) -> Types 
         input: size,
         view: size,
         link: placeholder,
+        slice_def: std.meta.declared_use(s, "octet.Slice")?,
+        seq_def: std.meta.declared_use(s, "octet.Seq")?,
         embedded: false,
     }
 }
 
-@budget(max_steps: 5000000)
+@budget(max_steps: 6000000)
 pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
-    let t = base_types(mut b, s.target)
+    let t = base_types(mut b, s, s.target)?
     t.input = std.meta.push_ty(mut b, .Emitted { item: 0 })
     t.view = std.meta.push_ty(mut b, .Emitted { item: 1 })
     t.link = std.meta.declared_use(s, "octet.Input")?
     t.embedded = std.meta.def_info(s, s.trait_def).path == "octet.Embedded"
-    let p = plan(mut b, s, t.bytes, t.embedded)?
+    let p = plan(mut b, s, t, t.embedded)?
     let items = records(mut b, p, t)
     let e = edges(mut b, p, .None)
     getters(mut b, mut items, p, t)
@@ -121,11 +127,11 @@ pub fn derive_layout(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     std.meta.items(b, items)
 }
 
-@budget(max_steps: 5000000)
+@budget(max_steps: 6000000)
 pub fn derive_fill(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
-    let t = base_types(mut b, s.target)
-    let p = plan(mut b, s, t.bytes, false)?
+    let t = base_types(mut b, s, s.target)?
+    let p = plan(mut b, s, t, false)?
     let items: Vec<std.meta.Item> = []
     let e = edges(mut b, p, .None)
     fill_writer(mut b, mut items, p, t, e)?

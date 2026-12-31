@@ -21,7 +21,7 @@ Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
 
 ```sh
 blood new hello && cd hello
-blood pkg add github:SilentBless/octet@v0.2.0 --path pkg/octet
+blood pkg add github:SilentBless/octet@v0.3.0 --path pkg/octet
 ```
 
 Add this PNG `Chunk` definition and test to the end of `main.blood`, then run `blood test`:
@@ -132,14 +132,14 @@ test "seal in place and split ciphertext from its 16-byte AEAD tag" {
 
 `@derive(octet.Choice)` encodes non-generic enums with explicit wire tags (`tag_bytes`: `1`, `2`, or `4`, default `1`) in `@octet.Choice(be)` or `@octet.Choice(le)` byte order. Variants can be unit cases or carry positional fixed-width fields: scalars, `octet.U24`, `octet.U48`, and non-empty `[u8; N]` arrays.
 
-Add `framed` on the enum to place a 1-byte payload length (`0..=255`) after the tag. A framed `Choice` can include one `@octet.Choice(unknown)` fallback `(Tag, [u8])` to borrow unrecognized extensions without losing framing or allocating. You can call `view`, `read`, `read_at`, `decode`, `write`, and `size` on the enum directly, or use the enum as a field type inside a `Layout`:
+Add `framed` on the enum for a 1-byte payload length (`0..=255`) after the tag, or set `length_bytes` (`1`, `2`, `3`, or `4`) for wider length prefixes such as 16-bit extensions or 24-bit (`U24`) handshake frames. In a framed `Choice`, known variants may end with a trailing `[u8]` slice and one `@octet.Choice(unknown)` fallback `(Tag, [u8])` may borrow unrecognized tags without losing framing or allocating. Call `view`, `read`, `read_at`, `decode`, `write`, `append`, and `size` on the enum directly, or embed it inside a `Layout`:
 
 ```rust
 @derive(Copy, octet.Choice)
-@octet.Choice(be, framed, tag_bytes: 2)
+@octet.Choice(be, tag_bytes: 2, length_bytes: 2)
 enum Extension {
     @octet.Choice(tag: 0x002b) Cookie([u8; 8])
-    @octet.Choice(tag: 0x0033) MaxData(octet.U24)
+    @octet.Choice(tag: 0x0033) KeyShare(u16, [u8])
     @octet.Choice(unknown) Unknown(u16, [u8])
 }
 ```
@@ -175,9 +175,10 @@ test "evaluate Add(Lit(10), Neg(Lit(3))) in bounded stack space" {
 }
 ```
 
-### Varints, custom codecs, and nested layouts
+### Scalar slices, record sequences, varints, and nested layouts
 
-- **Built-in varints:** Use `octet.Uleb128` (`u64`), `octet.Sleb128` (`i64`), and `octet.ZigZag` (`i64`) directly as field types. `octet.Uleb128` can also drive `@octet.length_of`. Overlong encodings fail with `Error.NonCanonical` and values past 64 bits fail with `Error.Overflow`.
+- **Scalar slices and record sequences:** Write `fn words() -> [u16]` (or any multi-byte scalar `[i16]`, `[u32]`, `[i32]`, `[u64]`, `[i64]`, `[f32]`, `[f64]`) to read a zero-copy endian `octet.Slice<T>` (`len`, `get`, `at`, `contains`, `iter`, `to_vec`) and write from `[T]`. Write `fn items() -> [Child.View]` (for an `@derive(octet.Embedded)` child) or `fn ops() -> [MyChoice]` to validate every element on read into an allocation-free `octet.Seq<T>` (`len`, `for_each`, `Child.at(seq, i)`, `Child.next(mut iter)`) and write directly from `[Child.Fields]` or `[MyChoice]`. Both `@octet.length_of` (byte-bounded) and `@octet.count_of` (element-counted, even for variable-length records) accept `min:` and `limit:`, as does `@octet.rest`.
+- **Built-in varints:** Use `octet.Uleb128` (`u64`), `octet.Sleb128` (`i64`), `octet.ZigZag` (`i64`), and `octet.Varint62` (`u64`, 2-bit MSB length prefix in `1`, `2`, `4`, or `8` big-endian bytes) directly as field types. Both `octet.Uleb128` and `octet.Varint62` can drive `@octet.length_of`.
 - **Custom codecs:** Define a `@derive(Copy)` marker struct with `priv binding: octet.Binding<In, Out, E>` (where `E` is an error enum) and implement `octet.Codec<In, Out, E>`. `In` and `Out` may differ, and any `Codec<u64, u64, E>` works in `@octet.length_of`.
 - **Nested layouts:** Derive `@derive(octet.Embedded)` on a child service when it fails only with `octet.Error`, then write `fn child() -> Child.View` in the parent. If a child can raise another error enum (from a custom `Codec` or `@octet.validate(using: fn)`), derive `@derive(octet.Layout)` on the child and bind it in the parent with `@octet.nested(read: Child.read, write: Child.encode, size: Child.size)`.
 

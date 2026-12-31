@@ -1,0 +1,346 @@
+namespace octet
+
+/// Multi-byte scalar element decoded in place from a borrowed endian byte slice.
+pub trait Word {
+    fn byte_width() -> u64
+    fn load_at(raw: [u8], at: u64, big: bool) -> Self
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: Self)
+}
+
+impl Word for u16 {
+    fn byte_width() -> u64 { 2 }
+    fn load_at(raw: [u8], at: u64, big: bool) -> u16 {
+        if big { std.bytes.load_u16_be(raw, at) } else { std.bytes.load_u16_le(raw, at) }
+    }
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: u16) {
+        if big { std.bytes.store_u16_be_slice(mut dst, at, value) }
+        else { std.bytes.store_u16_le_slice(mut dst, at, value) }
+    }
+}
+
+impl Word for i16 {
+    fn byte_width() -> u64 { 2 }
+    fn load_at(raw: [u8], at: u64, big: bool) -> i16 {
+        std.u16.to_i16(Word.load_at<u16>(raw, at, big))
+    }
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: i16) {
+        Word.store_at<u16>(mut dst, at, big, std.i16.to_u16(value))
+    }
+}
+
+impl Word for u32 {
+    fn byte_width() -> u64 { 4 }
+    fn load_at(raw: [u8], at: u64, big: bool) -> u32 {
+        if big { std.bytes.load_u32_be(raw, at) } else { std.bytes.load_u32_le(raw, at) }
+    }
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: u32) {
+        if big { std.bytes.store_u32_be_slice(mut dst, at, value) }
+        else { std.bytes.store_u32_le_slice(mut dst, at, value) }
+    }
+}
+
+impl Word for i32 {
+    fn byte_width() -> u64 { 4 }
+    fn load_at(raw: [u8], at: u64, big: bool) -> i32 {
+        std.u32.to_i32(Word.load_at<u32>(raw, at, big))
+    }
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: i32) {
+        Word.store_at<u32>(mut dst, at, big, std.i32.to_u32(value))
+    }
+}
+
+impl Word for u64 {
+    fn byte_width() -> u64 { 8 }
+    fn load_at(raw: [u8], at: u64, big: bool) -> u64 {
+        if big { std.bytes.load_u64_be(raw, at) } else { std.bytes.load_u64_le(raw, at) }
+    }
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: u64) {
+        if big { std.bytes.store_u64_be_slice(mut dst, at, value) }
+        else { std.bytes.store_u64_le_slice(mut dst, at, value) }
+    }
+}
+
+impl Word for i64 {
+    fn byte_width() -> u64 { 8 }
+    fn load_at(raw: [u8], at: u64, big: bool) -> i64 {
+        std.u64.to_i64(Word.load_at<u64>(raw, at, big))
+    }
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: i64) {
+        Word.store_at<u64>(mut dst, at, big, std.i64.to_u64(value))
+    }
+}
+
+impl Word for f32 {
+    fn byte_width() -> u64 { 4 }
+    fn load_at(raw: [u8], at: u64, big: bool) -> f32 {
+        std.f32.from_bits(Word.load_at<u32>(raw, at, big))
+    }
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: f32) {
+        Word.store_at<u32>(mut dst, at, big, std.f32.to_bits(value))
+    }
+}
+
+impl Word for f64 {
+    fn byte_width() -> u64 { 8 }
+    fn load_at(raw: [u8], at: u64, big: bool) -> f64 {
+        std.f64.from_bits(Word.load_at<u64>(raw, at, big))
+    }
+    fn store_at(mut dst: [u8], at: u64, big: bool, value: f64) {
+        Word.store_at<u64>(mut dst, at, big, std.f64.to_bits(value))
+    }
+}
+
+/// Zero-copy borrowed sequence of fixed-width endian scalars (`[u16]`, `[u32]`, `[u64]`, etc.).
+@derive(Copy)
+pub struct Slice<T> {
+    priv raw: [u8]
+    priv big: bool
+}
+
+pub fn Slice.len<T: Word>(s: Slice<T>) -> u64 {
+    s.raw.len / Word.byte_width<T>()
+}
+
+pub fn Slice.is_empty<T>(s: Slice<T>) -> bool {
+    s.raw.len == 0
+}
+
+pub fn Slice.bytes<T>(s: Slice<T>) -> [u8] from {s} {
+    s.raw
+}
+
+pub fn Slice.get<T: Word>(s: Slice<T>, index: u64) -> Option<T> {
+    let width = Word.byte_width<T>()
+    if index >= s.raw.len / width { return .None }
+    .Some(Word.load_at<T>(s.raw, index * width, s.big))
+}
+
+pub fn Slice.at<T: Word>(s: Slice<T>, index: u64) -> T {
+    let width = Word.byte_width<T>()
+    assert index < s.raw.len / width
+    Word.load_at<T>(s.raw, index * width, s.big)
+}
+
+pub fn Slice.contains<T: Word + Eq>(s: Slice<T>, target: T) -> bool {
+    let width = Word.byte_width<T>()
+    let n = s.raw.len / width
+    for i in 0..n {
+        if Word.load_at<T>(s.raw, i * width, s.big) == target { return true }
+    }
+    false
+}
+
+pub fn Slice.to_vec<T: Word>(s: Slice<T>) -> Vec<T> {
+    let width = Word.byte_width<T>()
+    let n = s.raw.len / width
+    let out = Vec.with_capacity<T>(n)
+    for i in 0..n {
+        out.push(Word.load_at<T>(s.raw, i * width, s.big))
+    }
+    out
+}
+
+@derive(Copy)
+pub struct SliceIter<T> {
+    priv raw: [u8]
+    priv offset: u64
+    priv big: bool
+}
+
+pub fn Slice.iter<T: Word>(s: Slice<T>) -> SliceIter<T> from {s} {
+    SliceIter { raw: s.raw, offset: 0, big: s.big }
+}
+
+pub fn SliceIter.next<T: Word>(mut it: SliceIter<T>) -> Option<T> {
+    let width = Word.byte_width<T>()
+    if it.offset + width > it.raw.len { return .None }
+    let item = Word.load_at<T>(it.raw, it.offset, it.big)
+    it.offset += width
+    .Some(item)
+}
+
+/// Zero-copy borrowed sequence of validated `Embedded` views or `Choice` values.
+@derive(Copy)
+pub struct Seq<T> {
+    priv raw: [u8]
+    priv count: u64
+}
+
+pub fn Seq.len<T>(s: Seq<T>) -> u64 {
+    s.count
+}
+
+pub fn Seq.is_empty<T>(s: Seq<T>) -> bool {
+    s.count == 0
+}
+
+pub fn Seq.bytes<T>(s: Seq<T>) -> [u8] from {s} {
+    s.raw
+}
+
+@derive(Copy)
+pub struct SeqIter<T> {
+    priv raw: [u8]
+    priv offset: u64
+    priv left: u64
+}
+
+pub fn Seq.iter<T: Reader>(s: Seq<T>) -> SeqIter<T> from {s} {
+    SeqIter { raw: s.raw, offset: 0, left: s.count }
+}
+
+pub fn SeqIter.is_empty<T>(it: SeqIter<T>) -> bool {
+    it.left == 0
+}
+
+pub fn SeqIter.remaining<T>(it: SeqIter<T>) -> u64 {
+    it.left
+}
+
+pub fn SeqIter.next_bytes<T: Reader>(mut it: SeqIter<T>) -> [u8] from {it} fails { Error } {
+    if it.left == 0 || it.offset >= it.raw.len {
+        fail .InvalidLength { at: it.offset }
+    }
+    let start = it.offset
+    let (_, width) = Reader.read<T>(it.raw[start..])?
+    if width == 0 || width > it.raw.len - start {
+        fail .InvalidLength { at: start }
+    }
+    let end = start + width
+    it.offset = end
+    it.left -= 1
+    it.raw[start..end]
+}
+
+pub fn Seq.slice_at<T: Reader>(s: Seq<T>, index: u64) -> [u8] from {s} fails { Error } {
+    if index >= s.count {
+        fail .InvalidLength { at: s.raw.len }
+    }
+    let pos = 0u64
+    for _ in 0..index {
+        let (_, width) = Reader.read<T>(s.raw[pos..])?
+        if width == 0 || width > s.raw.len - pos {
+            fail .InvalidLength { at: pos }
+        }
+        pos += width
+    }
+    let (_, width) = Reader.read<T>(s.raw[pos..])?
+    if width == 0 || width > s.raw.len - pos {
+        fail .InvalidLength { at: pos }
+    }
+    s.raw[pos..pos + width]
+}
+
+pub fn Seq.for_each<T: Reader>(s: Seq<T>, visit: (view T) -> () fails E) -> () fails { Error, E } {
+    let pos = 0u64
+    for _ in 0..s.count {
+        let (item, width) = Reader.read<T>(s.raw[pos..])?
+        if width == 0 || width > s.raw.len - pos {
+            fail .InvalidLength { at: pos }
+        }
+        visit(item)?
+        pos += width
+    }
+}
+
+@inline
+priv fn make_word_slice<T>(raw: [u8], big: bool) -> Slice<T> from {raw} {
+    Slice { raw, big }
+}
+
+@inline
+priv fn make_seq<T>(raw: [u8], count: u64) -> Seq<T> from {raw} {
+    Seq { raw, count }
+}
+
+priv fn scan_seq_bounded<T: Reader>(raw: [u8], at: u64, end: u64) -> Seq<T> from {raw} fails { Error } {
+    let span = raw[at..end]
+    let pos = 0u64
+    let count = 0u64
+    while pos < span.len {
+        let (_, width) = try { Reader.read<T>(span[pos..])? } catch {
+            error => fail bounded_error(error, rebase_offset(at, pos)),
+        }
+        if width == 0 || width > span.len - pos {
+            fail .InvalidLength { at: rebase_offset(at, pos) }
+        }
+        pos += width
+        count += 1
+    }
+    Seq { raw: span, count }
+}
+
+priv fn scan_seq_counted<T: Reader>(src: [u8], at: u64, wire_count: u64, bias: u64, suffix: u64, stop: u64, clamped: bool) -> (Seq<T>, u64) from {src} fails { Error } {
+    if wire_count < bias { fail .InvalidLength { at } }
+    let target = wire_count - bias
+    let window = src[at..stop]
+    let pos = 0u64
+    for _ in 0..target {
+        let (_, width) = try { Reader.read<T>(window[pos..])? } catch {
+            Error.NeedMore { at: inner_at, missing } => {
+                if clamped { fail .InvalidLength { at: rebase_offset(at, pos) } }
+                fail .NeedMore { at: rebase_offset(rebase_offset(at, pos), inner_at), missing }
+            },
+            Error.Trailing { at: inner_at } => fail .Trailing { at: rebase_offset(rebase_offset(at, pos), inner_at) },
+            Error.InvalidLength { at: inner_at } => fail .InvalidLength { at: rebase_offset(rebase_offset(at, pos), inner_at) },
+            Error.Mismatch { at: inner_at, expected, actual } => {
+                fail .Mismatch { at: rebase_offset(rebase_offset(at, pos), inner_at), expected, actual }
+            },
+            error => fail error,
+        }
+        if width == 0 || width > window.len - pos {
+            fail .InvalidLength { at: rebase_offset(at, pos) }
+        }
+        pos += width
+    }
+    let end = advance(at, pos, suffix)?
+    (Seq { raw: src[at..end], count: target }, end)
+}
+
+@inline
+priv fn check_word_bytes(at: u64, byte_len: u64, elem_width: u64) fails { Error } {
+    if byte_len % elem_width != 0 { fail .InvalidLength { at } }
+}
+
+@inline
+priv fn word_wire_bytes(at: u64, elem_count: u64, elem_width: u64) -> u64 fails { Error } {
+    if elem_count > std.u64.MAX / elem_width { fail .InvalidLength { at } }
+    elem_count * elem_width
+}
+
+priv fn write_words<T: Word + Copy>(mut dst: [u8], at: u64, big: bool, values: [T]) {
+    let width = Word.byte_width<T>()
+    for i in 0..values.len {
+        Word.store_at<T>(mut dst, at + i * width, big, values[i])
+    }
+}
+
+@inline
+priv fn count_items(at: u64, count: u64, bias: u64, min: u64, limit: u64) -> u64 fails { Error } {
+    if count > std.u64.MAX - bias { fail .InvalidLength { at } }
+    let stored = count + bias
+    at_least(at, stored, min)?
+    fit(stored, limit)?
+    stored
+}
+
+priv fn size_seq<In: Writer>(items: [In]) -> u64 fails { Error } {
+    let total = 0u64
+    for i in 0..items.len {
+        let width = Writer.size<In>(items[i])?
+        if width > std.u64.MAX - total { fail .InvalidLength { at: 0 } }
+        total += width
+    }
+    total
+}
+
+priv fn write_seq<In: Writer>(mut dst: [u8], at: u64, end: u64, items: [In]) fails { Error } {
+    let pos = at
+    for i in 0..items.len {
+        let width = Writer.write<In>(mut dst[pos..end], items[i])?
+        if width > end - pos { fail .InvalidLength { at: pos } }
+        pos += width
+    }
+    verify(at, end - at, pos - at)?
+}
+

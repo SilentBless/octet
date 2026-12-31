@@ -1,18 +1,22 @@
 namespace octet
 
-priv fn number(mut b: std.meta.Builder, f: Field, raw: std.meta.Expr, at: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn number(mut b: std.meta.Builder, f: Field, t: Types, raw: std.meta.Expr, at: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
     let .Number(kind) = f.shape else { fail invalid(f.name, "expected a number") }
-    let value = fetch(mut b, f, raw, at, at)
+    let value = fetch(mut b, f, t, raw, at, at, .None)
     widen(mut b, kind, value)
 }
 
-priv fn length_input(mut b: std.meta.Builder, f: Field, i: u64, e: Edges) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn length_input(mut b: std.meta.Builder, f: Field, t: Types, i: u64, e: Edges) -> std.meta.Expr fails { std.meta.Refused } {
     if f.shape is .Encoded(_) { return decoded_value(mut b, i) }
     let src = std.meta.param(mut b, 0)
-    number(mut b, f, src, e.at[i])?
+    number(mut b, f, t, src, e.at[i])?
 }
 
-priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, controller: u64, e: Edges,
+priv fn caches_length_local(f: Field) -> bool {
+    f.role is .RecordCount { .. } || (f.role is .Length { .. } && (f.min > 0 || f.limit < max_value(f)))
+}
+
+priv fn read_extent(mut b: std.meta.Builder, p: Plan, t: Types, i: u64, controller: u64, e: Edges,
                     suffix: u64, total: Option<std.meta.Expr>) -> std.meta.Expr fails { std.meta.Refused } {
     let tail = std.meta.u64_lit(mut b, suffix)
     let f = p.fields[controller]
@@ -22,8 +26,8 @@ priv fn read_extent(mut b: std.meta.Builder, p: Plan, i: u64, controller: u64, e
         return quote { $n - $tail }
     }
     let .Length { unit, bias, .. } = f.role else { fail invalid(f.name, "missing length") }
-    let value = if f.limit < max_value(f) { std.meta.local(mut b, "length${controller}") }
-        else { length_input(mut b, f, controller, e)? }
+    let value = if caches_length_local(f) { std.meta.local(mut b, "length${controller}") }
+        else { length_input(mut b, f, t, controller, e)? }
     let base = std.meta.u64_lit(mut b, bias)
     let scale = std.meta.u64_lit(mut b, unit)
     let start = e.at[i]
@@ -42,8 +46,25 @@ priv fn check_patch(mut b: std.meta.Builder, t: Types, p: Plan, e: Edges,
     let pos = e.at[patch.index]
     let sum = calculate(mut b, patch, src, e, t.bytes)
     let expected = widen(mut b, kind, sum)
-    let actual = number(mut b, field, src, pos)?
+    let actual = number(mut b, field, t, src, pos)?
     quote { verify($pos, $expected, $actual)? }
+}
+
+priv fn emit_bounded_slice_checks(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, t: Types,
+                                  f: Field, src: std.meta.Expr, e: Edges, i: u64) {
+    let at = e.at[i]
+    let end = e.at[i + 1]
+    if f.shape is .ScalarSlice { elem_width, .. } {
+        steps.push(.Do { expr: quote { require($src, $end)? } })
+        let width_lit = std.meta.u64_lit(mut b, elem_width)
+        steps.push(.Do { expr: quote { check_word_bytes($at, $end - $at, $width_lit)? } })
+    } else if f.shape is .RecordSeq { elem_output, .. } {
+        steps.push(.Do { expr: quote { require($src, $end)? } })
+        let seq_ty = std.meta.push_ty(mut b, .Named { def: t.seq_def, args: [elem_output] })
+        steps.push(.Let { name: "seq${i}", ty: seq_ty, value: quote { scan_seq_bounded($src, $at, $end)? } })
+        let seq_local = std.meta.local(mut b, "seq${i}")
+        steps.push(.Let { name: "count${i}", ty: t.size, value: quote { Seq.len($seq_local) } })
+    }
 }
 
 priv fn read_steps(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges) -> Vec<std.meta.Step> fails { std.meta.Refused } {
@@ -58,53 +79,97 @@ priv fn read_steps(mut b: std.meta.Builder, p: Plan, t: Types, e: Edges) -> Vec<
         let end = e.at[i + 1]
         suffix -= f.width
         if f.sizing is .Controller(controller) {
-            let value = read_extent(mut b, p, i, controller, e, suffix, total)?
-            steps.push(.Let { name: "end${i}", ty: t.size, value })
-            if p.fields[controller].role is .Total {
-                implicit_end = true
-            } else if total is .Some(n) {
+            if p.fields[controller].role is .RecordCount { bias, .. } {
+                let .RecordSeq { elem_output, .. } = f.shape else { fail invalid(f.name, "expected a record sequence") }
+                let wire_count = std.meta.local(mut b, "length${controller}")
+                let bias_lit = std.meta.u64_lit(mut b, bias)
                 let tail = std.meta.u64_lit(mut b, suffix)
-                steps.push(.Do { expr: quote { within_frame($at, $end, $tail, $n)? } })
-            }
-            if f.shape is .Encoded(a) {
-                steps.push(.Do { expr: quote { require($src, $end)? } })
-                decode_exact(mut b, mut steps, t, a, src, e, i)
+                let (stop, clamped) = if total is .Some(n) {
+                    (quote { if $n - $tail < $src.len { $n - $tail } else { $src.len } },
+                     quote { $n - $tail <= $src.len })
+                } else {
+                    (quote { $src.len }, std.meta.bool_lit(mut b, false))
+                }
+                let seq_ty = std.meta.push_ty(mut b, .Named { def: t.seq_def, args: [elem_output] })
+                let pair_ty = std.meta.push_ty(mut b, .Tuple { items: [seq_ty, t.size] })
+                steps.push(.Let {
+                    name: "counted${i}",
+                    ty: pair_ty,
+                    value: quote { scan_seq_counted($src, $at, $wire_count, $bias_lit, $tail, $stop, $clamped)? },
+                })
+                let pair_local = std.meta.local(mut b, "counted${i}")
+                let seq_part = std.meta.field_expr(mut b, pair_local, "0")
+                steps.push(.Let { name: "count${i}", ty: t.size, value: quote { Seq.len($seq_part) } })
+                steps.push(.Let { name: "end${i}", ty: t.size, value: std.meta.field_expr(mut b, pair_local, "1") })
+                if total is .Some(n) {
+                    steps.push(.Do { expr: quote { within_frame($at, $end, $tail, $n)? } })
+                }
+            } else {
+                let value = read_extent(mut b, p, t, i, controller, e, suffix, total)?
+                steps.push(.Let { name: "end${i}", ty: t.size, value })
+                if p.fields[controller].role is .Total {
+                    implicit_end = true
+                } else if total is .Some(n) {
+                    let tail = std.meta.u64_lit(mut b, suffix)
+                    steps.push(.Do { expr: quote { within_frame($at, $end, $tail, $n)? } })
+                }
+                if f.shape is .Encoded(a) {
+                    steps.push(.Do { expr: quote { require($src, $end)? } })
+                    decode_exact(mut b, mut steps, t, a, src, e, i)
+                } else {
+                    emit_bounded_slice_checks(mut b, mut steps, t, f, src, e, i)
+                }
             }
         } else if f.sizing is .Rest {
             let tail = std.meta.u64_lit(mut b, suffix)
             steps.push(.Let { name: "end${i}", ty: t.size, value: quote { rest_end($src, $at, $tail)? } })
+            if f.min > 0 {
+                let min_lit = std.meta.u64_lit(mut b, f.min)
+                steps.push(.Do { expr: quote { at_least($at, $end - $at, $min_lit)? } })
+            }
             if f.limit < std.u64.MAX {
                 let limit = std.meta.u64_lit(mut b, f.limit)
                 steps.push(.Do { expr: quote { fit($end - $at, $limit)? } })
             }
+            emit_bounded_slice_checks(mut b, mut steps, t, f, src, e, i)
         } else if f.shape is .Encoded(a) {
             decode(mut b, mut steps, t, a, src, at, i, suffix, total)
         }
         let checks: Vec<std.meta.Step> = []
-        if f.role is .Length { .. } && f.limit < max_value(f) {
-            let wire = length_input(mut b, f, i, e)?
+        if caches_length_local(f) {
+            let wire = length_input(mut b, f, t, i, e)?
             let value = std.meta.local(mut b, "length${i}")
-            let limit = std.meta.u64_lit(mut b, f.limit)
             checks.push(.Let { name: "length${i}", ty: t.size, value: wire })
-            checks.push(.Do { expr: quote { fit($value, $limit)? } })
+            if f.min > 0 {
+                let min_lit = std.meta.u64_lit(mut b, f.min)
+                checks.push(.Do { expr: quote { at_least($at, $value, $min_lit)? } })
+            }
+            if f.limit < max_value(f) {
+                let limit = std.meta.u64_lit(mut b, f.limit)
+                checks.push(.Do { expr: quote { fit($value, $limit)? } })
+            }
         }
         if f.role is .Total {
-            let wire = number(mut b, f, src, at)?
+            let wire = number(mut b, f, t, src, at)?
             let value = std.meta.local(mut b, "total")
             let limit = std.meta.u64_lit(mut b, f.limit)
             let tail = std.meta.u64_lit(mut b, suffix)
             checks.push(.Let { name: "total", ty: t.size, value: wire })
+            if f.min > 0 {
+                let min_lit = std.meta.u64_lit(mut b, f.min)
+                checks.push(.Do { expr: quote { at_least($at, $value, $min_lit)? } })
+            }
             checks.push(.Do { expr: quote { fit($value, $limit)? } })
             checks.push(.Do { expr: quote { within_frame($at, $end, $tail, $value)? } })
             total = .Some(value)
         }
         if f.role is .Constant(value) {
             let expected = std.meta.u64_lit(mut b, value)
-            let actual = number(mut b, f, src, at)?
+            let actual = number(mut b, f, t, src, at)?
             checks.push(.Do { expr: quote { verify($at, $expected, $actual)? } })
         }
         if f.validator is .Some(cb) {
-            let value = fetch(mut b, f, src, at, end)
+            let value = fetch(mut b, f, t, src, at, end, .None)
             checks.push(.Do { expr: validator(mut b, cb, value) })
         }
         for patch in p.patches {

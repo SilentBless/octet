@@ -26,6 +26,11 @@ priv fn fit(value: u64, limit: u64) fails { Error } {
 }
 
 @inline
+priv fn at_least(at: u64, value: u64, min: u64) fails { Error } {
+    if value < min { fail .InvalidLength { at } }
+}
+
+@inline
 priv fn advance(at: u64, length: u64, suffix: u64) -> u64 fails { Error } {
     if length > std.u64.MAX - at - suffix { fail .InvalidLength { at } }
     at + length
@@ -52,12 +57,14 @@ priv fn rest_end(src: [u8], at: u64, suffix: u64) -> u64 fails { Error } {
 }
 
 @inline
-priv fn units(at: u64, length: u64, unit: u64, bias: u64, limit: u64) -> u64 fails { Error } {
+priv fn units(at: u64, length: u64, unit: u64, bias: u64, min: u64, limit: u64) -> u64 fails { Error } {
     if length % unit != 0 { fail .InvalidLength { at } }
     let n = length / unit
     if n > std.u64.MAX - bias { fail .InvalidLength { at } }
-    fit(n + bias, limit)?
-    n + bias
+    let stored = n + bias
+    at_least(at, stored, min)?
+    fit(stored, limit)?
+    stored
 }
 
 @inline
